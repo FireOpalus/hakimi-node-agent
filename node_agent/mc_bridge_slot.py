@@ -33,6 +33,29 @@ _INVENTORY_ENTRY_RE = re.compile(r"^([a-z0-9_]{1,48}):([1-9][0-9]{0,4})$")
 _PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
 _VALID_COMBAT_MODES = frozenset({"evade", "guard"})
 _VALID_TIME_OF_DAY = frozenset({"day", "sunset", "night", "sunrise"})
+_VALID_REFLEX_MODES = frozenset(
+    {
+        "auto_eat",
+        "shield_ready",
+        "shield_raised",
+        "auto_torch",
+        "sheltered",
+        "combat_retreat",
+        "evade_active",
+        "hazard_fire",
+        "hazard_water",
+        "hazard_lava",
+        "hazard_suffocation",
+        "hazard_void",
+        "hazard_freeze",
+        "hazard_contact",
+        "hazard_powder_snow",
+        "hazard_cactus",
+        "hazard_berry_bush",
+        "unstuck_blacklist",
+    }
+)
+_ACTIVE_TASK_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 
 
 def _empty_equipment() -> dict[str, str]:
@@ -127,6 +150,109 @@ def _sanitize_nearby_resources(raw: Any) -> list[str]:
     return out
 
 
+def _normalize_dimension(raw: Any, fallback: str = "") -> str:
+    if not isinstance(raw, str):
+        return fallback
+    cleaned = raw.strip()
+    if not cleaned:
+        return fallback
+    if cleaned.lower().startswith("minecraft:"):
+        cleaned = cleaned[len("minecraft:") :]
+    return cleaned[:32] if cleaned else fallback
+
+
+def _sanitize_safe_food_count(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if 0 <= raw <= 2304:
+        return raw
+    return None
+
+
+def _sanitize_sky_exposed(raw: Any) -> bool | None:
+    return raw if isinstance(raw, bool) else None
+
+
+def _sanitize_sky_light(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    if 0 <= raw <= 15:
+        return raw
+    return None
+
+
+def _sanitize_reflex_modes(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if len(out) >= 8:
+            break
+        if not isinstance(entry, str):
+            continue
+        cleaned = entry.strip().lower()
+        if cleaned in _VALID_REFLEX_MODES and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def _sanitize_nearby_players(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        clean = _sanitize_guard_target(raw)
+        return [clean] if clean else []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if len(out) >= 6:
+            break
+        clean = _sanitize_guard_target(entry)
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        out.append(clean)
+    return out
+
+
+def _sanitize_active_task(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().lower()
+    return cleaned if _ACTIVE_TASK_RE.fullmatch(cleaned) else ""
+
+
+def _sanitize_optional_pos(raw: Any) -> list[float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict) and all(k in raw for k in ("x", "y", "z")):
+        coords = (raw["x"], raw["y"], raw["z"])
+    elif isinstance(raw, (list, tuple)) and len(raw) == 3:
+        coords = tuple(raw)
+    else:
+        return None
+    out: list[float] = []
+    for val in coords:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        fval = float(val)
+        if not math.isfinite(fval):
+            return None
+        out.append(fval)
+    return out
+
+
+def _sanitize_optional_timestamp(raw: Any) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    fval = float(raw)
+    if not math.isfinite(fval) or fval < 0:
+        return None
+    return fval
+
+
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
@@ -193,7 +319,7 @@ class McBridgeSlot:
         enabled: bool = False,
         bridge_url: str = "ws://hakimi-mc-agent:8791/ws",
         token: str = "",
-        rpc_timeout: float = 35.0,
+        rpc_timeout: float = 42.0,
         max_frame_bytes: int = _BRIDGE_MAX_FRAME_BYTES,
         reconnect_base: float = 0.5,
         reconnect_max: float = 15.0,
@@ -235,13 +361,27 @@ class McBridgeSlot:
             "pos": None,
             "health": None,
             "food": None,
+            "active_task": "",
             "equipment": _empty_equipment(),
             "inventory_summary": [],
             "free_slots": None,
+            "safe_food_count": None,
+            "in_water": False,
+            "in_shelter": False,
+            "sky_exposed": None,
+            "sky_light": None,
             "combat_mode": "evade",
             "guard_target": "",
             "time_of_day": "",
             "nearby_resources": [],
+            "reflex_modes": [],
+            "nearby_players": [],
+            "last_death_pos": None,
+            "last_death_dimension": "",
+            "last_death_at": None,
+            "cave_entry_pos": None,
+            "wearing_gold_armor": False,
+            "has_water_bucket": False,
             "activity": "",
             "nearby_entities": [],
             "recent_chat_or_sign": "",
@@ -255,6 +395,8 @@ class McBridgeSlot:
             snap["nearby_entities"] = list(snap["nearby_entities"])
         if isinstance(snap.get("nearby_players"), list):
             snap["nearby_players"] = list(snap["nearby_players"])
+        else:
+            snap["nearby_players"] = []
         if isinstance(snap.get("equipment"), dict):
             snap["equipment"] = dict(snap["equipment"])
         else:
@@ -267,6 +409,14 @@ class McBridgeSlot:
             snap["nearby_resources"] = list(snap["nearby_resources"])
         else:
             snap["nearby_resources"] = []
+        if isinstance(snap.get("reflex_modes"), list):
+            snap["reflex_modes"] = list(snap["reflex_modes"])
+        else:
+            snap["reflex_modes"] = []
+        if isinstance(snap.get("last_death_pos"), list):
+            snap["last_death_pos"] = list(snap["last_death_pos"])
+        if isinstance(snap.get("cave_entry_pos"), list):
+            snap["cave_entry_pos"] = list(snap["cave_entry_pos"])
         return snap
 
     def start(self) -> None:
@@ -349,33 +499,63 @@ class McBridgeSlot:
         self._activity = activity
         self._updated_at = updated_at
 
-        prev_combat_mode = _sanitize_combat_mode(self._latest_snapshot.get("combat_mode"), "evade")
+        prev = self._latest_snapshot
+        prev_combat_mode = _sanitize_combat_mode(prev.get("combat_mode"), "evade")
         combat_mode = (
             _sanitize_combat_mode(raw["combat_mode"], prev_combat_mode)
             if "combat_mode" in raw
             else prev_combat_mode
         )
         if connected:
+            dimension = (
+                _normalize_dimension(raw["dimension"], fallback="unknown")
+                if "dimension" in raw
+                else _normalize_dimension(prev.get("dimension"), fallback="unknown")
+            )
+            active_task = (
+                _sanitize_active_task(raw["active_task"])
+                if "active_task" in raw
+                else _sanitize_active_task(prev.get("active_task"))
+            )
             equipment = (
                 _sanitize_equipment(raw["equipment"])
                 if "equipment" in raw
-                else _sanitize_equipment(self._latest_snapshot.get("equipment"))
+                else _sanitize_equipment(prev.get("equipment"))
             )
             inventory_summary = (
                 _sanitize_inventory_summary(raw["inventory_summary"])
                 if "inventory_summary" in raw
-                else _sanitize_inventory_summary(self._latest_snapshot.get("inventory_summary"))
+                else _sanitize_inventory_summary(prev.get("inventory_summary"))
             )
             free_slots = (
                 _sanitize_free_slots(raw["free_slots"])
                 if "free_slots" in raw
-                else _sanitize_free_slots(self._latest_snapshot.get("free_slots"))
+                else _sanitize_free_slots(prev.get("free_slots"))
+            )
+            safe_food_count = (
+                _sanitize_safe_food_count(raw["safe_food_count"])
+                if "safe_food_count" in raw
+                else _sanitize_safe_food_count(prev.get("safe_food_count"))
+            )
+            in_water = bool(raw["in_water"]) if "in_water" in raw else bool(prev.get("in_water"))
+            in_shelter = (
+                bool(raw["in_shelter"]) if "in_shelter" in raw else bool(prev.get("in_shelter"))
+            )
+            sky_exposed = (
+                _sanitize_sky_exposed(raw["sky_exposed"])
+                if "sky_exposed" in raw
+                else _sanitize_sky_exposed(prev.get("sky_exposed"))
+            )
+            sky_light = (
+                _sanitize_sky_light(raw["sky_light"])
+                if "sky_light" in raw
+                else _sanitize_sky_light(prev.get("sky_light"))
             )
             guard_target = (
                 (
                     _sanitize_guard_target(raw["guard_target"])
                     if "guard_target" in raw
-                    else _sanitize_guard_target(self._latest_snapshot.get("guard_target"))
+                    else _sanitize_guard_target(prev.get("guard_target"))
                 )
                 if combat_mode == "guard"
                 else ""
@@ -383,20 +563,79 @@ class McBridgeSlot:
             time_of_day = (
                 _sanitize_time_of_day(raw["time_of_day"])
                 if "time_of_day" in raw
-                else _sanitize_time_of_day(self._latest_snapshot.get("time_of_day"))
+                else _sanitize_time_of_day(prev.get("time_of_day"))
             )
             nearby_resources = (
                 _sanitize_nearby_resources(raw["nearby_resources"])
                 if "nearby_resources" in raw
-                else _sanitize_nearby_resources(self._latest_snapshot.get("nearby_resources"))
+                else _sanitize_nearby_resources(prev.get("nearby_resources"))
+            )
+            reflex_modes = (
+                _sanitize_reflex_modes(raw["reflex_modes"])
+                if "reflex_modes" in raw
+                else _sanitize_reflex_modes(prev.get("reflex_modes"))
+            )
+            nearby_players = (
+                _sanitize_nearby_players(raw["nearby_players"])
+                if "nearby_players" in raw
+                else _sanitize_nearby_players(prev.get("nearby_players"))
+            )
+            last_death_pos = (
+                _sanitize_optional_pos(raw["last_death_pos"])
+                if "last_death_pos" in raw
+                else _sanitize_optional_pos(prev.get("last_death_pos"))
+            )
+            last_death_dimension = (
+                _normalize_dimension(raw["last_death_dimension"], fallback="")
+                if "last_death_dimension" in raw
+                else _normalize_dimension(prev.get("last_death_dimension"), fallback="")
+            )
+            last_death_at = (
+                _sanitize_optional_timestamp(raw["last_death_at"])
+                if "last_death_at" in raw
+                else _sanitize_optional_timestamp(prev.get("last_death_at"))
+            )
+            cave_entry_pos = (
+                _sanitize_optional_pos(raw["cave_entry_pos"])
+                if "cave_entry_pos" in raw
+                else _sanitize_optional_pos(prev.get("cave_entry_pos"))
+            )
+            wearing_gold_armor = (
+                bool(raw["wearing_gold_armor"])
+                if "wearing_gold_armor" in raw
+                else bool(prev.get("wearing_gold_armor"))
+            )
+            has_water_bucket = (
+                bool(raw["has_water_bucket"])
+                if "has_water_bucket" in raw
+                else bool(prev.get("has_water_bucket"))
             )
         else:
+            dimension = (
+                _normalize_dimension(raw["dimension"], fallback="unknown")
+                if "dimension" in raw
+                else "unknown"
+            )
+            active_task = ""
             equipment = _empty_equipment()
             inventory_summary = []
             free_slots = None
+            safe_food_count = None
+            in_water = False
+            in_shelter = False
+            sky_exposed = None
+            sky_light = None
             guard_target = ""
             time_of_day = ""
             nearby_resources = []
+            reflex_modes = []
+            nearby_players = []
+            last_death_pos = None
+            last_death_dimension = ""
+            last_death_at = None
+            cave_entry_pos = None
+            wearing_gold_armor = False
+            has_water_bucket = False
 
         merged = dict(self._latest_snapshot)
         merged.update(raw)
@@ -405,16 +644,36 @@ class McBridgeSlot:
         merged["mc_enabled"] = mc_enabled
         merged["mc_configured"] = mc_configured
         merged["paused"] = paused
+        merged["dimension"] = dimension
+        merged["active_task"] = active_task
         merged["activity"] = activity
         merged["updated_at"] = updated_at
         merged["equipment"] = equipment
         merged["inventory_summary"] = inventory_summary
         merged["free_slots"] = free_slots
+        merged["safe_food_count"] = safe_food_count
+        merged["in_water"] = in_water
+        merged["in_shelter"] = in_shelter
+        merged["sky_exposed"] = sky_exposed
+        merged["sky_light"] = sky_light
         merged["combat_mode"] = combat_mode
         merged["guard_target"] = guard_target
         merged["time_of_day"] = time_of_day
         merged["nearby_resources"] = nearby_resources
-        if isinstance(merged.get("nearby_entities"), list):
+        merged["reflex_modes"] = reflex_modes
+        merged["nearby_players"] = nearby_players
+        merged["last_death_pos"] = last_death_pos
+        merged["last_death_dimension"] = last_death_dimension
+        merged["last_death_at"] = last_death_at
+        merged["cave_entry_pos"] = cave_entry_pos
+        merged["wearing_gold_armor"] = wearing_gold_armor
+        merged["has_water_bucket"] = has_water_bucket
+        if not connected:
+            merged["pos"] = None
+            merged["health"] = None
+            merged["food"] = None
+            merged["nearby_entities"] = []
+        elif isinstance(merged.get("nearby_entities"), list):
             merged["nearby_entities"] = list(merged["nearby_entities"])
         self._latest_snapshot = merged
         return self.current_snapshot()
@@ -581,25 +840,15 @@ class McBridgeSlot:
                 self._activity = "MC容器重连中"
                 self._updated_at = now
                 synthetic = {
-                    **self.current_snapshot(),
+                    **self._default_snapshot(),
                     "connected": False,
                     "bridge_ready": False,
                     "mc_enabled": False,
                     "mc_configured": False,
                     "paused": self._paused,
-                    "pos": None,
-                    "health": None,
-                    "food": None,
-                    "equipment": _empty_equipment(),
-                    "inventory_summary": [],
-                    "free_slots": None,
                     "combat_mode": _sanitize_combat_mode(
                         self._latest_snapshot.get("combat_mode"), "evade"
                     ),
-                    "guard_target": "",
-                    "time_of_day": "",
-                    "nearby_resources": [],
-                    "nearby_entities": [],
                     "activity": "MC容器重连中",
                     "updated_at": now,
                 }

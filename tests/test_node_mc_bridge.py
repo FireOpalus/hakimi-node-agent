@@ -1065,3 +1065,149 @@ async def test_mc_bridge_snapshot_inventory_sanitization_and_new_actions_passthr
             )
         finally:
             await slot.close()
+
+
+def test_mc_bridge_timeout_defaults_canonical_snapshot_and_disconnect_reset(tmp_path: Path) -> None:
+    """Verify 42s RPC timeout defaults, canonical L0 snapshot fields, and clean disconnect reset."""
+    default_cfg = NodeAgentSettings(
+        _env_file=None,
+        node_ws_url="ws://127.0.0.1:18443/ws/node/0123456789abcdef01234567",
+        node_ws_token=NODE_TOKEN,
+        temp_dir=tmp_path / "node_bili_jobs",
+    )
+    assert default_cfg.mc_rpc_timeout == 42.0
+
+    slot = McBridgeSlot()
+    assert slot.rpc_timeout == 42.0
+
+    default_snap = slot.current_snapshot()
+    canonical_keys = {
+        "safe_food_count",
+        "in_water",
+        "in_shelter",
+        "sky_exposed",
+        "sky_light",
+        "reflex_modes",
+        "nearby_players",
+        "active_task",
+        "dimension",
+        "last_death_pos",
+        "last_death_dimension",
+        "last_death_at",
+        "cave_entry_pos",
+        "wearing_gold_armor",
+        "has_water_bucket",
+    }
+    assert canonical_keys <= set(default_snap.keys())
+
+    live = slot._apply_snapshot_dict(
+        {
+            "connected": True,
+            "dimension": "minecraft:the_nether",
+            "active_task": "acquire",
+            "safe_food_count": 7,
+            "in_water": True,
+            "in_shelter": True,
+            "sky_exposed": False,
+            "sky_light": 4,
+            "reflex_modes": [
+                "auto_eat",
+                "hazard_lava",
+                "hazard_freeze",
+                "hazard_contact",
+                "bad_mode",
+            ],
+            "nearby_players": ["Boiser", "bad player!"],
+            "last_death_pos": {"x": 1, "y": 64, "z": -2},
+            "last_death_dimension": "minecraft:overworld",
+            "last_death_at": 1700000100.0,
+            "cave_entry_pos": [5, 70, -8],
+            "wearing_gold_armor": True,
+            "has_water_bucket": True,
+        }
+    )
+    assert live["dimension"] == "the_nether"
+    assert live["active_task"] == "acquire"
+    assert live["safe_food_count"] == 7
+    assert live["in_water"] is True
+    assert live["in_shelter"] is True
+    assert live["sky_exposed"] is False
+    assert live["sky_light"] == 4
+    assert live["reflex_modes"] == ["auto_eat", "hazard_lava", "hazard_freeze", "hazard_contact"]
+    assert live["nearby_players"] == ["Boiser"]
+    assert live["last_death_pos"] == [1.0, 64.0, -2.0]
+    assert live["last_death_dimension"] == "overworld"
+    assert live["last_death_at"] == 1700000100.0
+    assert live["cave_entry_pos"] == [5.0, 70.0, -8.0]
+    assert live["wearing_gold_armor"] is True
+    assert live["has_water_bucket"] is True
+
+    # Disconnect MUST clear all live survival & tracking fields (no stale leak across reconnects).
+    disc = slot._apply_snapshot_dict({"connected": False})
+    assert disc["dimension"] == "unknown"
+    assert disc["active_task"] == ""
+    assert disc["safe_food_count"] is None
+    assert disc["in_water"] is False
+    assert disc["in_shelter"] is False
+    assert disc["sky_exposed"] is None
+    assert disc["sky_light"] is None
+    assert disc["reflex_modes"] == []
+    assert disc["nearby_players"] == []
+    assert disc["last_death_pos"] is None
+    assert disc["last_death_dimension"] == ""
+    assert disc["last_death_at"] is None
+    assert disc["cave_entry_pos"] is None
+    assert disc["wearing_gold_armor"] is False
+    assert disc["has_water_bucket"] is False
+
+
+async def test_daemon_mc_rpc_lane_isolated_from_slow_bili_downloads(tmp_path: Path) -> None:
+    """Saturating Bili RPC semaphore must NOT block concurrent MC RPC execution."""
+    bili_started = asyncio.Event()
+    bili_release = asyncio.Event()
+    bili_in_flight = 0
+
+    class BlockingCollector(BiliCollector):
+        async def video_storyboard(self, params: dict[str, Any]) -> dict[str, Any]:
+            nonlocal bili_in_flight
+            bili_in_flight += 1
+            if bili_in_flight >= 4:
+                bili_started.set()
+            await bili_release.wait()
+            return {"ok": True}
+
+    class FastMcSlot(McBridgeSlot):
+        async def status(self) -> dict[str, Any]:
+            return {"connected": True, "bridge_ready": True, "phase": "phase4_live"}
+
+    class FakeWS:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, Any]] = []
+
+        async def send(self, raw: str) -> None:
+            self.sent.append(json.loads(raw))
+
+    cfg = _make_settings(tmp_path, mc_bridge_enabled=False)
+    collector = BlockingCollector(min_interval=0.0, temp_dir=tmp_path / "jobs")
+    daemon = NodeDaemon(cfg, collector=collector, mc_slot=FastMcSlot())
+    ws = FakeWS()
+
+    bili_tasks = [
+        asyncio.create_task(daemon._dispatch_rpc(ws, f"bili-{i}", "bili.video_storyboard", {}))
+        for i in range(4)
+    ]
+    try:
+        await asyncio.wait_for(bili_started.wait(), timeout=2.0)
+        # All 4 Bili semaphore slots are occupied; MC status MUST still finish immediately.
+        await asyncio.wait_for(
+            daemon._dispatch_rpc(ws, "mc-fast-1", "mc.status", {}),
+            timeout=0.5,
+        )
+        mc_replies = [m for m in ws.sent if m.get("id") == "mc-fast-1"]
+        assert len(mc_replies) == 1
+        assert mc_replies[0]["ok"] is True
+        assert mc_replies[0]["data"]["bridge_ready"] is True
+    finally:
+        bili_release.set()
+        await asyncio.gather(*bili_tasks, return_exceptions=True)
+        await collector.close()

@@ -68,6 +68,7 @@ class NodeDaemon:
                 self.mc_slot.on_event = self._forward_mc_event
         self.reconnect_base = max(0.01, float(reconnect_base))
         self._rpc_semaphore = asyncio.Semaphore(4)
+        self._mc_rpc_semaphore = asyncio.Semaphore(4)
         self._send_lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -201,7 +202,8 @@ class NodeDaemon:
                     "ts": time.time(),
                 }
             else:
-                async with self._rpc_semaphore:
+                sem = self._mc_rpc_semaphore if action.startswith("mc.") else self._rpc_semaphore
+                async with sem:
                     data = await self._execute_action(action, params)
 
             response = {
