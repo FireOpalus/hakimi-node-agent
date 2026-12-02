@@ -979,6 +979,9 @@ async def test_daemon_hello_concurrent_nonblocking_ping_and_reconnect_backoff(
                 "bili.request",
                 "bili.cover_thumb",
                 "bili.video_storyboard",
+                "bili.qr_generate",
+                "bili.qr_poll",
+                "bili.cookie_refresh",
                 "mc.slot",
             ]
             assert ping_latency_s is not None and ping_latency_s < 0.05

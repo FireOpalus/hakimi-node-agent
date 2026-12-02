@@ -23,6 +23,25 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from .bili_auth import (
+    COOKIE_CONFIRM_PATH,
+    COOKIE_INFO_PATH,
+    COOKIE_REFRESH_PATH,
+    CORRESPOND_PREFIX,
+    PASSPORT_HEADERS,
+    PASSPORT_ORIGIN,
+    QR_GENERATE_PATH,
+    QR_KEY_RE,
+    QR_POLL_PATH,
+    WEB_ORIGIN,
+    correspond_path,
+    extract_bili_set_cookies,
+    extract_bili_url_cookies,
+    extract_refresh_csrf,
+    is_valid_token_value,
+    validate_qr_url,
+)
+
 log = logging.getLogger("node_agent.bili")
 
 PUBLIC_API_ORIGIN = "https://api.bilibili.com"
@@ -1278,3 +1297,329 @@ class BiliCollector:
                 except asyncio.CancelledError:
                     await wipe_job
                     raise
+
+    async def _bounded_http_raw(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        data: dict[str, str] | None = None,
+        headers: dict[str, str],
+        max_bytes: int,
+    ) -> tuple[int, bytes, list[str]]:
+        try:
+            async with self._http.stream(
+                method,
+                url,
+                params=params,
+                data=data,
+                headers=headers,
+                follow_redirects=False,
+            ) as response:
+                if 300 <= response.status_code < 400:
+                    raise CollectorError(
+                        "bili_redirect_forbidden", upstream_status=response.status_code
+                    )
+                buf = bytearray()
+                async for chunk in response.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise CollectorError("upstream_body_too_large")
+                set_cookies = response.headers.get_list("set-cookie")
+                return response.status_code, bytes(buf), set_cookies
+        except CollectorError:
+            raise
+        except httpx.HTTPError:
+            raise CollectorError("bili_upstream_unavailable") from None
+
+    async def _fetch_spi_buvid(self) -> dict[str, str]:
+        try:
+            await self._pace()
+            obj = await self._bounded_json(
+                "GET",
+                PUBLIC_API_ORIGIN + "/x/frontend/finger/spi",
+                headers=dict(PASSPORT_HEADERS),
+                max_bytes=65_536,
+            )
+        except CollectorError:
+            return {}
+        if obj.get("code") != 0 or not isinstance(obj.get("data"), dict):
+            return {}
+        out: dict[str, str] = {}
+        b3 = obj["data"].get("b_3")
+        b4 = obj["data"].get("b_4")
+        if is_valid_token_value(b3):
+            out["buvid3"] = b3
+        if is_valid_token_value(b4):
+            out["buvid4"] = b4
+        return out
+
+    async def qr_generate(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        await self._pace()
+        status_code, body, _ = await self._bounded_http_raw(
+            "GET",
+            PASSPORT_ORIGIN + QR_GENERATE_PATH,
+            headers=dict(PASSPORT_HEADERS),
+            max_bytes=65_536,
+        )
+        if status_code >= 400:
+            raise CollectorError("bili_http_status", upstream_status=status_code)
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CollectorError("bili_invalid_json") from None
+        if (
+            not isinstance(obj, dict)
+            or obj.get("code") != 0
+            or not isinstance(obj.get("data"), dict)
+        ):
+            code = (
+                obj.get("code")
+                if isinstance(obj, dict) and isinstance(obj.get("code"), int)
+                else None
+            )
+            raise CollectorError("bili_qr_generate_failed", upstream_code=code)
+        qr_key = obj["data"].get("qrcode_key")
+        qr_url = validate_qr_url(obj["data"].get("url"))
+        if not isinstance(qr_key, str) or not QR_KEY_RE.fullmatch(qr_key) or qr_url is None:
+            raise CollectorError("bili_qr_generate_failed")
+        return {"qrcode_key": qr_key, "url": qr_url}
+
+    async def qr_poll(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        qr_key = params.get("qrcode_key")
+        if not isinstance(qr_key, str) or not QR_KEY_RE.fullmatch(qr_key):
+            raise CollectorError("invalid_params")
+        await self._pace()
+        status_code, body, set_cookies = await self._bounded_http_raw(
+            "GET",
+            PASSPORT_ORIGIN + QR_POLL_PATH,
+            params={"qrcode_key": qr_key},
+            headers=dict(PASSPORT_HEADERS),
+            max_bytes=65_536,
+        )
+        if status_code >= 400:
+            raise CollectorError("bili_http_status", upstream_status=status_code)
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CollectorError("bili_invalid_json") from None
+        if (
+            not isinstance(obj, dict)
+            or obj.get("code") != 0
+            or not isinstance(obj.get("data"), dict)
+        ):
+            code = (
+                obj.get("code")
+                if isinstance(obj, dict) and isinstance(obj.get("code"), int)
+                else None
+            )
+            raise CollectorError("bili_qr_poll_failed", upstream_code=code)
+
+        data = obj["data"]
+        poll_code = data.get("code")
+        if poll_code == 86101:
+            return {"status": "waiting"}
+        if poll_code == 86090:
+            return {"status": "scanned"}
+        if poll_code == 86038:
+            return {"status": "expired"}
+        if poll_code != 0:
+            raise CollectorError(
+                "bili_qr_poll_failed",
+                upstream_code=poll_code if isinstance(poll_code, int) else None,
+            )
+
+        merged_cookies = extract_bili_url_cookies(data.get("url"))
+        merged_cookies.update(extract_bili_set_cookies(set_cookies))
+        if not merged_cookies.get("sessdata") or not merged_cookies.get("bili_jct"):
+            raise CollectorError("bili_qr_cookies_missing")
+
+        if not merged_cookies.get("buvid3") or not merged_cookies.get("buvid4"):
+            spi = await self._fetch_spi_buvid()
+            for key in ("buvid3", "buvid4"):
+                if not merged_cookies.get(key) and spi.get(key):
+                    merged_cookies[key] = spi[key]
+
+        raw_rt = str(data.get("refresh_token") or "").strip()
+        refresh_token = raw_rt if is_valid_token_value(raw_rt, max_len=256) else ""
+        return {
+            "status": "confirmed",
+            "cookies": {
+                "sessdata": merged_cookies.get("sessdata", ""),
+                "bili_jct": merged_cookies.get("bili_jct", ""),
+                "buvid3": merged_cookies.get("buvid3", ""),
+                "buvid4": merged_cookies.get("buvid4", ""),
+            },
+            "refresh_token": refresh_token,
+        }
+
+    async def cookie_refresh(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        cookies = _normalize_cookies(params.get("cookies"))
+        old_jct = cookies.get("bili_jct", "")
+        if not cookies.get("SESSDATA") or not old_jct:
+            raise CollectorError("bili_credentials_invalid")
+        old_refresh_token = str(params.get("refresh_token") or "").strip()
+        if not is_valid_token_value(old_refresh_token, max_len=256):
+            raise CollectorError("bili_refresh_token_missing")
+
+        old_headers = dict(PASSPORT_HEADERS)
+        old_headers["Cookie"] = _build_cookie_header(cookies)
+
+        # Step 1: Check whether Bilibili requests a cookie refresh
+        await self._pace()
+        status_code, body, _ = await self._bounded_http_raw(
+            "GET",
+            PASSPORT_ORIGIN + COOKIE_INFO_PATH,
+            params={"csrf": old_jct},
+            headers=old_headers,
+            max_bytes=65_536,
+        )
+        if status_code == 401:
+            raise CollectorError("bili_cookie_expired", upstream_status=401)
+        if status_code in {412, 429}:
+            raise CollectorError("bili_account_risk", upstream_status=status_code)
+        if status_code >= 400:
+            raise CollectorError("bili_http_status", upstream_status=status_code)
+        try:
+            info_obj = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CollectorError("bili_invalid_json") from None
+        if not isinstance(info_obj, dict):
+            raise CollectorError("bili_invalid_json")
+        info_code = info_obj.get("code")
+        if info_code == -101:
+            raise CollectorError("bili_cookie_expired", upstream_code=-101)
+        if info_code in {-352, -412}:
+            raise CollectorError("bili_account_risk", upstream_code=info_code)
+        if info_code != 0 or not isinstance(info_obj.get("data"), dict):
+            raise CollectorError(
+                "bili_refresh_unavailable",
+                upstream_code=info_code if isinstance(info_code, int) else None,
+            )
+
+        info_data = info_obj["data"]
+        if not info_data.get("refresh"):
+            return {"refreshed": False, "needs_refresh": False, "reason": "fresh"}
+
+        raw_ts = info_data.get("timestamp")
+        ts_ms = (
+            int(raw_ts)
+            if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0
+            else int(time.time() * 1000)
+        )
+        cpath = correspond_path(ts_ms)
+
+        # Step 2: Fetch correspond HTML page to obtain refresh_csrf
+        await self._pace()
+        c_status, c_body, _ = await self._bounded_http_raw(
+            "GET",
+            WEB_ORIGIN + CORRESPOND_PREFIX + cpath,
+            headers=old_headers,
+            max_bytes=262_144,
+        )
+        if c_status == 401:
+            raise CollectorError("bili_cookie_expired", upstream_status=401)
+        if c_status in {412, 429}:
+            raise CollectorError("bili_account_risk", upstream_status=c_status)
+        if c_status >= 400:
+            raise CollectorError("bili_http_status", upstream_status=c_status)
+        refresh_csrf = extract_refresh_csrf(c_body.decode("utf-8", errors="ignore"))
+        if not refresh_csrf:
+            raise CollectorError("bili_refresh_csrf_missing")
+
+        # Step 3: Exchange refresh_csrf + old refresh_token for new cookies + new refresh_token
+        await self._pace()
+        r_status, r_body, r_set_cookies = await self._bounded_http_raw(
+            "POST",
+            PASSPORT_ORIGIN + COOKIE_REFRESH_PATH,
+            data={
+                "csrf": old_jct,
+                "refresh_csrf": refresh_csrf,
+                "source": "main_web",
+                "refresh_token": old_refresh_token,
+            },
+            headers=old_headers,
+            max_bytes=65_536,
+        )
+        if r_status == 401:
+            raise CollectorError("bili_cookie_expired", upstream_status=401)
+        if r_status in {412, 429}:
+            raise CollectorError("bili_account_risk", upstream_status=r_status)
+        if r_status >= 400:
+            raise CollectorError("bili_http_status", upstream_status=r_status)
+        try:
+            r_obj = json.loads(r_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CollectorError("bili_invalid_json") from None
+        if not isinstance(r_obj, dict):
+            raise CollectorError("bili_invalid_json")
+        r_code = r_obj.get("code")
+        if r_code == -101:
+            raise CollectorError("bili_cookie_expired", upstream_code=-101)
+        if r_code in {-352, -412}:
+            raise CollectorError("bili_account_risk", upstream_code=r_code)
+        if r_code != 0 or not isinstance(r_obj.get("data"), dict):
+            raise CollectorError(
+                "bili_refresh_failed",
+                upstream_code=r_code if isinstance(r_code, int) else None,
+            )
+
+        extracted = extract_bili_set_cookies(r_set_cookies)
+        new_sessdata = extracted.get("sessdata", "")
+        new_jct = extracted.get("bili_jct", "")
+        new_refresh_token = str(r_obj["data"].get("refresh_token") or "").strip()
+        if (
+            not new_sessdata
+            or not new_jct
+            or not is_valid_token_value(new_refresh_token, max_len=256)
+        ):
+            raise CollectorError("bili_refresh_incomplete")
+
+        new_cookies_canonical = {
+            "SESSDATA": new_sessdata,
+            "bili_jct": new_jct,
+            "buvid3": extracted.get("buvid3") or cookies.get("buvid3", ""),
+            "buvid4": extracted.get("buvid4") or cookies.get("buvid4", ""),
+        }
+        new_headers = dict(PASSPORT_HEADERS)
+        new_headers["Cookie"] = _build_cookie_header(new_cookies_canonical)
+
+        # Step 4: Best-effort confirm refresh (invalidates old refresh_token on Bilibili side)
+        confirmed = False
+        try:
+            await self._pace()
+            cf_status, cf_body, _ = await self._bounded_http_raw(
+                "POST",
+                PASSPORT_ORIGIN + COOKIE_CONFIRM_PATH,
+                data={
+                    "csrf": new_jct,
+                    "refresh_token": old_refresh_token,
+                },
+                headers=new_headers,
+                max_bytes=65_536,
+            )
+            if cf_status < 400:
+                cf_obj = json.loads(cf_body.decode("utf-8"))
+                confirmed = isinstance(cf_obj, dict) and cf_obj.get("code") == 0
+        except (CollectorError, UnicodeDecodeError, json.JSONDecodeError):
+            confirmed = False
+
+        return {
+            "refreshed": True,
+            "needs_refresh": True,
+            "confirmed": confirmed,
+            "cookies": {
+                "sessdata": new_sessdata,
+                "bili_jct": new_jct,
+                "buvid3": new_cookies_canonical["buvid3"],
+                "buvid4": new_cookies_canonical["buvid4"],
+            },
+            "refresh_token": new_refresh_token,
+        }

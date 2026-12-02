@@ -26,6 +26,9 @@ CAPABILITIES = [
     "bili.request",
     "bili.cover_thumb",
     "bili.video_storyboard",
+    "bili.qr_generate",
+    "bili.qr_poll",
+    "bili.cookie_refresh",
     "mc.slot",
 ]
 
@@ -169,6 +172,12 @@ class NodeDaemon:
             return await self.collector.cover_thumb(params)
         if action == "bili.video_storyboard":
             return await self.collector.video_storyboard(params)
+        if action == "bili.qr_generate":
+            return await self.collector.qr_generate(params)
+        if action == "bili.qr_poll":
+            return await self.collector.qr_poll(params)
+        if action == "bili.cookie_refresh":
+            return await self.collector.cookie_refresh(params)
         if action == "mc.status":
             return await self.mc_slot.status()
         if action == "mc.dispatch_goal":
