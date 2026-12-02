@@ -158,8 +158,11 @@ def extract_bili_url_cookies(raw_url: Any) -> dict[str, str]:
     return found
 
 
+ALLOWED_QR_HOSTS = frozenset({"passport.bilibili.com", "account.bilibili.com"})
+
+
 def validate_qr_url(raw_url: Any) -> str | None:
-    """Verify Bilibili QR login URL stays strictly on ``https://passport.bilibili.com/``."""
+    """Verify Bilibili QR login URL stays strictly on official Bilibili auth hosts."""
     if not isinstance(raw_url, str) or not raw_url or len(raw_url) > 512:
         return None
     if any(ord(ch) < 33 or ord(ch) > 126 for ch in raw_url):
@@ -171,7 +174,7 @@ def validate_qr_url(raw_url: Any) -> str | None:
         return None
     if (
         parsed.scheme != "https"
-        or (parsed.hostname or "").lower() != "passport.bilibili.com"
+        or (parsed.hostname or "").lower() not in ALLOWED_QR_HOSTS
         or port not in {None, 443}
         or parsed.username is not None
         or parsed.password is not None
