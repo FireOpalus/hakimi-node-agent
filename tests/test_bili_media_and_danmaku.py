@@ -19,12 +19,19 @@ from websockets.asyncio.server import serve
 
 from node_agent.bili_collector import (
     BULKY_SLICE_TARGET_BYTES,
+    CDN_MAX_REDIRECTS,
     CHROME_USER_AGENT,
     MEDIA_CHUNK_SIZE,
+    MEDIA_YTDLP_AUDIO_FORMAT,
+    MEDIA_YTDLP_VIDEO_FORMAT,
     STORYBOARD_MAX_JPEG_BYTES,
     UPLOAD_BFS_MAX_JPEG_BYTES,
     BiliCollector,
     CollectorError,
+    _extract_allowed_cdn_urls,
+    _PinnedPublicTransport,
+    _select_dash_pair,
+    _validate_cdn_url,
 )
 from node_agent.bili_danmaku import (
     DANMAKU_MAX_RESULT_BYTES,
@@ -1092,3 +1099,901 @@ async def test_real_ffmpeg_mux_and_mp3_transcode_hardened_flags(tmp_path: Path) 
         assert 0.5 <= dur_a <= 2.0
     finally:
         await collector.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Residential CN CDN Failover, Bounded Redirects & DNS Public-IP Pinning
+# ---------------------------------------------------------------------------
+
+
+def _wbi_nav_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "code": 0,
+            "data": {
+                "isLogin": True,
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/" + "a" * 32 + ".png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/" + "b" * 32 + ".png",
+                },
+            },
+        },
+    )
+
+
+def test_cdn_url_validation_priority_and_ssrf_blocks() -> None:
+    # Priority ordering: official :443 direct > official :443 mirrorhw > mcdn :443 > mcdn high-port;
+    # third-party PCDN (mountaintoys, szbdyd, yirujs), non-HTTPS, non-443 non-MCDN, and private IPs
+    # are strictly filtered out.
+    stream = {
+        "baseUrl": "https://xy106x108x58x40xy.mcdn.bilivideo.cn:8082/a.m4s",
+        "backupUrl": [
+            "https://b-na371ad4guqmkj1aytas77rn5vcop6ir33e.edge.mountaintoys.cn:4483/a.m4s",
+            "https://node1.szbdyd.com:4480/a.m4s",
+            "https://zz13.yirujs.com/a.m4s",
+            "https://upos-sz-mirrorhwo1.bilivideo.com/a.m4s",
+            "https://xy106x108x58x40xy.mcdn.bilivideo.cn/a.m4s",
+            "https://upos-sz-mirrorcoso1.bilivideo.com/a.m4s",
+            "https://upos-hz-mirrorakam.akamaized.net/a.m4s",
+        ],
+    }
+    allowed, had_raw = _extract_allowed_cdn_urls(stream)
+    assert had_raw is True
+    assert allowed == [
+        "https://upos-sz-mirrorcoso1.bilivideo.com/a.m4s",
+        "https://upos-hz-mirrorakam.akamaized.net/a.m4s",
+        "https://upos-sz-mirrorhwo1.bilivideo.com/a.m4s",
+        "https://xy106x108x58x40xy.mcdn.bilivideo.cn/a.m4s",
+        "https://xy106x108x58x40xy.mcdn.bilivideo.cn:8082/a.m4s",
+    ]
+
+    # Strict SSRF rejections
+    for bad_url in (
+        "http://upos-sz-mirrorcos.bilivideo.com/v.m4s",
+        "http://xy106x108x58x40xy.mcdn.bilivideo.cn:8082/v.m4s",
+        "https://b-na371ad4guqmkj1aytas77rn5vcop6ir33e.edge.mountaintoys.cn:4483/v.m4s",
+        "https://node1.szbdyd.com:4480/v.m4s",
+        "https://zz13.yirujs.com/v.m4s",
+        "https://evil.example/v.m4s",
+        "https://127.0.0.1/v.m4s",
+        "https://upos-sz-mirrorcos.bilivideo.com:8082/v.m4s",
+        "https://upos-hz-mirrorakam.akamaized.net:8443/v.m4s",
+        "https://xy106x108x58x40xy.mcdn.bilivideo.cn:22/v.m4s",
+        "https://xy106x108x58x40xy.mcdn.bilivideo.cn:80/v.m4s",
+        "https://xy127x0x0x1xy.mcdn.bilivideo.cn:8082/v.m4s",
+        "https://xy10x0x0x1xy.mcdn.bilivideo.cn:8082/v.m4s",
+        "https://xy192x168x1x1xy.mcdn.bilivideo.cn:8082/v.m4s",
+        "https://xy100x64x1x2xy.mcdn.bilivideo.cn:8082/v.m4s",
+        "https://xy169x254x169x254xy.mcdn.bilivideo.cn:8082/v.m4s",
+        "https://xy127x0x0x1xy.mcdn.bilivideo.cn/v.m4s",
+        "https://xy256x1x1x1xy.mcdn.bilivideo.cn:8082/v.m4s",
+        "https://user:pass@upos-sz-mirrorcos.bilivideo.com/v.m4s",
+        "https://upos-sz-mirrorcos.bilivideo.com/v.m4s#frag",
+    ):
+        with pytest.raises(CollectorError, match="video_download_network_forbidden"):
+            _validate_cdn_url(bad_url)
+
+    # Stream with ONLY blocked PCDN hosts still fails closed with video_download_cdn_host_blocked
+    blocked_dash = {
+        "audio": [
+            {
+                "id": 30216,
+                "bandwidth": 65_000,
+                "baseUrl": "https://b-na.edge.mountaintoys.cn:4483/a.m4s",
+                "backupUrl": ["https://node1.szbdyd.com:4480/a.m4s"],
+            }
+        ],
+        "video": [
+            {
+                "id": 16,
+                "width": 640,
+                "height": 360,
+                "bandwidth": 200_000,
+                "codecs": "avc1.64001E",
+                "mimeType": "video/mp4",
+                "baseUrl": "https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s",
+            }
+        ],
+    }
+    with pytest.raises(CollectorError, match="video_download_cdn_host_blocked"):
+        _select_dash_pair(blocked_dash, 120.0, max_video_bytes=40 * 1024 * 1024)
+
+
+async def test_video_fetch_bv1ax1vzxeou_residential_pcdn_mcdn_and_302_failover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reproduce live DX4600 BV1aX1vzXEou playurl: mcdn:8082 + mountaintoys:4483 + hwo1->302."""
+    bvid = "BV1aX1vzXEou"
+    synthetic_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"M" * 4096
+    cdn_calls: list[tuple[str, int | None, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == "api.bilibili.com":
+            if request.url.path == "/x/web-interface/nav":
+                return _wbi_nav_response()
+            if request.url.path == "/x/web-interface/view":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "bvid": bvid,
+                            "cid": 44085152551,
+                            "duration": 200,
+                            "pages": [{"page": 1, "cid": 44085152551, "duration": 200}],
+                        },
+                    },
+                )
+            if request.url.path == "/x/player/wbi/playurl":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "dash": {
+                                "audio": [
+                                    {
+                                        "id": 30216,
+                                        "bandwidth": 65_745,
+                                        "codecs": "mp4a.40.2",
+                                        "baseUrl": (
+                                            "https://xy106x108x58x40xy.mcdn.bilivideo.cn:8082/a0.m4s"
+                                        ),
+                                        "backupUrl": [
+                                            "https://b-na371ad4.edge.mountaintoys.cn:4483/a0.m4s",
+                                            "https://upos-sz-mirrorhwo1.bilivideo.com/a0.m4s",
+                                        ],
+                                    },
+                                    {
+                                        "id": 30280,
+                                        "bandwidth": 197_544,
+                                        "codecs": "mp4a.40.2",
+                                        "baseUrl": (
+                                            "https://xy112x26x150x77xy.mcdn.bilivideo.cn:8082/a1.m4s"
+                                        ),
+                                        "backupUrl": [
+                                            "https://b-pa071ad4.edge.mountaintoys.cn:4483/a1.m4s",
+                                            "https://upos-sz-mirrorcoso1.bilivideo.com/a1.m4s",
+                                        ],
+                                    },
+                                ],
+                                "video": [
+                                    {
+                                        "id": 16,
+                                        "width": 640,
+                                        "height": 360,
+                                        "bandwidth": 640_000,
+                                        "codecs": "avc1.64001E",
+                                        "mimeType": "video/mp4",
+                                        "baseUrl": (
+                                            "https://xy36x248x201x226xy.mcdn.bilivideo.cn:8082/v.m4s"
+                                        ),
+                                        "backupUrl": [
+                                            "https://b-na371ad4.edge.mountaintoys.cn:4483/v.m4s",
+                                            "https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s",
+                                        ],
+                                    }
+                                ],
+                            }
+                        },
+                    },
+                )
+
+        if host in {"b-na371ad4.edge.mountaintoys.cn", "b-pa071ad4.edge.mountaintoys.cn"}:
+            raise AssertionError(f"Blocked PCDN host must never be contacted: {request.url}")
+        if host in {"zz13.yirujs.com", "txl6.nexitech.cn"}:
+            raise AssertionError(f"Blocked redirect host must never be contacted: {request.url}")
+
+        hdrs = {k.lower(): v for k, v in request.headers.items()}
+        cdn_calls.append((host, request.url.port, hdrs))
+        if host == "upos-sz-mirrorhwo1.bilivideo.com":
+            return httpx.Response(302, headers={"Location": "https://zz13.yirujs.com/a0.m4s"})
+        if host == "xy106x108x58x40xy.mcdn.bilivideo.cn" and request.url.port == 8082:
+            return httpx.Response(
+                206,
+                content=b"mcdn-audio-bytes",
+                headers={"Content-Range": "bytes 0-15/16", "Content-Length": "16"},
+            )
+        if host == "upos-sz-mirrorcoso1.bilivideo.com":
+            return httpx.Response(
+                206,
+                content=b"cos-video-bytes!",
+                headers={"Content-Range": "bytes 0-15/16", "Content-Length": "16"},
+            )
+        raise AssertionError(f"Unexpected CDN request: {request.url}")
+
+    async def fake_exec(
+        argv: list[str], *, cwd: Path, env: dict[str, str], wait_limit: float
+    ) -> tuple[int, bytes, bytes]:
+        _ = cwd, env, wait_limit
+        tool = Path(argv[0]).name
+        if tool == "ffmpeg":
+            await asyncio.to_thread(Path(argv[-1]).write_bytes, synthetic_mp4)
+            return 0, b"", b""
+        if tool == "ffprobe":
+            return (
+                0,
+                json.dumps({"format": {"duration": "200.0", "format_name": "mp4"}}).encode(),
+                b"",
+            )
+        raise AssertionError(f"Unexpected argv: {argv}")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    collector = BiliCollector(min_interval=0.0, temp_dir=tmp_path / "bv_jobs", http_client=client)
+    monkeypatch.setattr(collector, "_exec_bounded", fake_exec)
+    try:
+        meta = await collector.video_fetch(
+            {"bvid": bvid, "cookies": {"sessdata": "secret-bv-cookie-never-to-cdn"}}
+        )
+        assert meta["mode"] == "video_mp4"
+        assert meta["duration"] == 200.0
+        assert meta["byte_size"] == len(synthetic_mp4)
+
+        # Official :443 tried first for audio[0] (mirrorhwo1 -> 302 rejected) -> mcdn:8082 succeeds;
+        # official :443 mirrorcoso1 tried first for video and succeeds immediately.
+        assert [(h, p) for h, p, _ in cdn_calls] == [
+            ("upos-sz-mirrorhwo1.bilivideo.com", None),
+            ("xy106x108x58x40xy.mcdn.bilivideo.cn", 8082),
+            ("upos-sz-mirrorcoso1.bilivideo.com", None),
+        ]
+        for _, _, hdrs in cdn_calls:
+            assert "cookie" not in hdrs
+            assert "origin" not in hdrs
+            assert hdrs["referer"] == "https://www.bilibili.com/"
+    finally:
+        await collector.close()
+        await client.aclose()
+
+
+async def test_video_fetch_cross_track_failover_when_lowest_track_blocked_or_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When lowest-bitrate audio/video tracks fail across all mirrors, fall over to next tracks."""
+    synthetic_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"X" * 2048
+    seen_cdn_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == "api.bilibili.com":
+            if request.url.path == "/x/web-interface/nav":
+                return _wbi_nav_response()
+            if request.url.path == "/x/web-interface/view":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "bvid": TEST_BVID,
+                            "cid": 9999,
+                            "duration": 100,
+                            "pages": [{"page": 1, "cid": 9999, "duration": 100}],
+                        },
+                    },
+                )
+            if request.url.path == "/x/player/wbi/playurl":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "dash": {
+                                "audio": [
+                                    {
+                                        "id": 30216,
+                                        "bandwidth": 65_000,
+                                        "codecs": "mp4a.40.2",
+                                        "baseUrl": (
+                                            "https://xy106x108x58x40xy.mcdn.bilivideo.cn:8082/a0.m4s"
+                                        ),
+                                        "backupUrl": [
+                                            "https://upos-sz-mirrorhwo1.bilivideo.com/a0.m4s",
+                                        ],
+                                    },
+                                    {
+                                        "id": 30280,
+                                        "bandwidth": 197_000,
+                                        "codecs": "mp4a.40.2",
+                                        "baseUrl": "https://upos-sz-mirrorcoso1.bilivideo.com/a1.m4s",
+                                    },
+                                ],
+                                "video": [
+                                    {
+                                        "id": 16,
+                                        "width": 640,
+                                        "height": 360,
+                                        "bandwidth": 300_000,
+                                        "codecs": "avc1.64001E",
+                                        "mimeType": "video/mp4",
+                                        "baseUrl": "https://upos-sz-mirrorali.bilivideo.com/v0.m4s",
+                                    },
+                                    {
+                                        "id": 32,
+                                        "width": 852,
+                                        "height": 480,
+                                        "bandwidth": 500_000,
+                                        "codecs": "avc1.64001F",
+                                        "mimeType": "video/mp4",
+                                        "baseUrl": "https://upos-sz-estgoss.bilivideo.com/v1.m4s",
+                                    },
+                                ],
+                            }
+                        },
+                    },
+                )
+
+        seen_cdn_hosts.append(host)
+        if host == "upos-sz-mirrorhwo1.bilivideo.com":
+            return httpx.Response(302, headers={"Location": "https://txl6.nexitech.cn/a0.m4s"})
+        if host == "xy106x108x58x40xy.mcdn.bilivideo.cn":
+            return httpx.Response(403)
+        if host == "upos-sz-mirrorcoso1.bilivideo.com":
+            return httpx.Response(200, content=b"good-audio-track-2")
+        if host == "upos-sz-mirrorali.bilivideo.com":
+            return httpx.Response(403)
+        if host == "upos-sz-estgoss.bilivideo.com":
+            return httpx.Response(200, content=b"good-video-track-2")
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    async def fake_exec(
+        argv: list[str], *, cwd: Path, env: dict[str, str], wait_limit: float
+    ) -> tuple[int, bytes, bytes]:
+        _ = cwd, env, wait_limit
+        tool = Path(argv[0]).name
+        if tool == "ffmpeg":
+            await asyncio.to_thread(Path(argv[-1]).write_bytes, synthetic_mp4)
+            return 0, b"", b""
+        if tool == "ffprobe":
+            return (
+                0,
+                json.dumps({"format": {"duration": "100.0", "format_name": "mp4"}}).encode(),
+                b"",
+            )
+        raise AssertionError(f"Unexpected argv: {argv}")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    collector = BiliCollector(min_interval=0.0, temp_dir=tmp_path / "xtrack", http_client=client)
+    monkeypatch.setattr(collector, "_exec_bounded", fake_exec)
+    try:
+        meta = await collector.video_fetch({"bvid": TEST_BVID})
+        assert meta["mode"] == "video_mp4"
+        assert seen_cdn_hosts == [
+            "upos-sz-mirrorhwo1.bilivideo.com",
+            "xy106x108x58x40xy.mcdn.bilivideo.cn",
+            "upos-sz-mirrorcoso1.bilivideo.com",
+            "upos-sz-mirrorali.bilivideo.com",
+            "upos-sz-estgoss.bilivideo.com",
+        ]
+    finally:
+        await collector.close()
+        await client.aclose()
+
+
+async def test_cdn_download_bounded_redirects_failover_and_timeout(tmp_path: Path) -> None:
+    assert CDN_MAX_REDIRECTS == 2
+    seen: list[tuple[str, dict[str, str]]] = []
+    dest = tmp_path / "track.m4s"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hdrs = {k.lower(): v for k, v in request.headers.items()}
+        assert "cookie" not in hdrs and "origin" not in hdrs
+        seen.append((str(request.url), hdrs))
+        path = request.url.path
+
+        # Valid 2-hop redirect chain -> succeeds
+        if path == "/hop0":
+            return httpx.Response(
+                301, headers={"Location": "https://upos-sz-mirrorcos.bilivideo.com/hop1"}
+            )
+        if path == "/hop1":
+            return httpx.Response(
+                307, headers={"Location": "https://upos-hz-mirrorakam.akamaized.net/hop2"}
+            )
+        if path == "/hop2":
+            return httpx.Response(200, content=b"two-hop-ok")
+
+        # 3-hop redirect chain exceeds CDN_MAX_REDIRECTS=2 -> rejected
+        if path == "/loop0":
+            return httpx.Response(
+                302, headers={"Location": "https://upos-sz-mirrorcos.bilivideo.com/loop1"}
+            )
+        if path == "/loop1":
+            return httpx.Response(
+                302, headers={"Location": "https://upos-sz-mirrorcos.bilivideo.com/loop2"}
+            )
+        if path == "/loop2":
+            return httpx.Response(
+                302, headers={"Location": "https://upos-sz-mirrorcos.bilivideo.com/loop3"}
+            )
+
+        # Evil / downgrade / non-443 non-MCDN redirects
+        if path == "/to-evil":
+            return httpx.Response(302, headers={"Location": "https://evil.example/secret"})
+        if path == "/to-http":
+            return httpx.Response(
+                302, headers={"Location": "http://upos-sz-mirrorcos.bilivideo.com/clear"}
+            )
+        if path == "/to-private-mcdn":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://xy127x0x0x1xy.mcdn.bilivideo.cn:8082/local"},
+            )
+        if path == "/timeout":
+            raise httpx.ReadTimeout("simulated timeout", request=request)
+        if path == "/http567":
+            return httpx.Response(567)
+        if path == "/http403":
+            return httpx.Response(403)
+        if path == "/ok":
+            return httpx.Response(200, content=b"backup-ok")
+        if path == "/oversized":
+            return httpx.Response(200, headers={"Content-Length": "99999"}, content=b"x")
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    collector = BiliCollector(min_interval=0.0, temp_dir=tmp_path / "redir", http_client=client)
+    try:
+        # 1. Exactly 2 bounded redirect hops to allowlisted CDN hosts succeed
+        written = await collector._download_cdn_stream(
+            ["https://upos-sz-mirrorhwo1.bilivideo.com/hop0"], dest, max_bytes=1024
+        )
+        assert written == len(b"two-hop-ok")
+        assert dest.read_bytes() == b"two-hop-ok"
+
+        # 2. >2 redirect hops on candidate 0 rejected cleanly and fails over to candidate 1
+        seen.clear()
+        written2 = await collector._download_cdn_stream(
+            [
+                "https://upos-sz-mirrorcos.bilivideo.com/loop0",
+                "https://upos-sz-estgoss.bilivideo.com/ok",
+            ],
+            dest,
+            max_bytes=1024,
+        )
+        assert written2 == len(b"backup-ok")
+        assert not any("/loop3" in url for url, _ in seen)
+
+        # 3. 3-hop redirect with NO backup raises video_download_network_forbidden
+        with pytest.raises(CollectorError, match="video_download_network_forbidden"):
+            await collector._download_cdn_stream(
+                ["https://upos-sz-mirrorcos.bilivideo.com/loop0"], dest, max_bytes=1024
+            )
+
+        # 4. Forbidden redirect targets (evil host, HTTP downgrade, private MCDN) NEVER fetched,
+        # and fail over cleanly to a valid backup candidate
+        seen.clear()
+        written3 = await collector._download_cdn_stream(
+            [
+                "https://upos-sz-mirrorhwo1.bilivideo.com/to-evil",
+                "https://upos-sz-mirrorhwo1.bilivideo.com/to-http",
+                "https://upos-sz-mirrorhwo1.bilivideo.com/to-private-mcdn",
+                "https://upos-sz-mirrorcos.bilivideo.com/http403",
+                "https://upos-sz-mirrorcos.bilivideo.com/http567",
+                "https://upos-sz-mirrorcos.bilivideo.com/timeout",
+                "https://upos-sz-estgoss.bilivideo.com/ok",
+            ],
+            dest,
+            max_bytes=1024,
+        )
+        assert written3 == len(b"backup-ok")
+        assert not any(
+            bad in url for url, _ in seen for bad in ("evil.example", "http://", "xy127x0x0x1xy")
+        )
+
+        # 5. Forbidden redirect with NO backup raises video_download_network_forbidden
+        with pytest.raises(CollectorError, match="video_download_network_forbidden"):
+            await collector._download_cdn_stream(
+                ["https://upos-sz-mirrorhwo1.bilivideo.com/to-evil"], dest, max_bytes=1024
+            )
+
+        # 6. Oversized stream still propagates video_download_size immediately
+        with pytest.raises(CollectorError, match="video_download_size"):
+            await collector._download_cdn_stream(
+                ["https://upos-sz-mirrorcos.bilivideo.com/oversized"], dest, max_bytes=1024
+            )
+    finally:
+        await collector.close()
+        await client.aclose()
+
+
+async def test_pinned_public_transport_and_dns_ssrf_rejection(tmp_path: Path) -> None:
+    """Verify public-IP DNS pinning, Host+SNI preservation, and non-public IP rejection."""
+    inner_requests: list[httpx.Request] = []
+
+    class RecordingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            inner_requests.append(request)
+            return httpx.Response(200, content=b"pinned-ok")
+
+    dns_table: dict[str, list[str]] = {
+        "upos-sz-mirrorcoso1.bilivideo.com": ["240e:ff:e020:99b::1", "116.196.147.62"],
+        "xy106x108x58x40xy.mcdn.bilivideo.cn": ["106.108.58.40"],
+        "evil-rebind.mcdn.bilivideo.cn": ["116.196.147.62", "192.168.1.1"],
+        "loopback.mcdn.bilivideo.cn": ["127.0.0.1"],
+        "cgnat.mcdn.bilivideo.cn": ["100.64.0.1"],
+        "linklocal.mcdn.bilivideo.cn": ["169.254.169.254"],
+        "ipv6local.mcdn.bilivideo.cn": ["fe80::1"],
+        "ipv6mapped.mcdn.bilivideo.cn": ["::ffff:127.0.0.1"],
+    }
+
+    async def fake_dns(host: str, port: int) -> list[str]:
+        _ = port
+        return dns_table[host]
+
+    transport = _PinnedPublicTransport(inner=RecordingTransport(), dns_resolver=fake_dns)
+    async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+        # 1. Official :443 dual-stack prefers IPv4 first with Host + TLS SNI preserved
+        resp1 = await client.get("https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s")
+        assert resp1.status_code == 200
+        req1 = inner_requests[-1]
+        assert str(req1.url) == "https://116.196.147.62/v.m4s"
+        assert req1.headers["host"] == "upos-sz-mirrorcoso1.bilivideo.com"
+        assert req1.headers["connection"] == "close"
+        assert req1.extensions["sni_hostname"] == "upos-sz-mirrorcoso1.bilivideo.com"
+
+        # 2. Official MCDN high-port pins IP, keeps host:port Host header and hostname SNI
+        resp2 = await client.get("https://xy106x108x58x40xy.mcdn.bilivideo.cn:8082/a.m4s")
+        assert resp2.status_code == 200
+        req2 = inner_requests[-1]
+        assert str(req2.url) == "https://106.108.58.40:8082/a.m4s"
+        assert req2.headers["host"] == "xy106x108x58x40xy.mcdn.bilivideo.cn:8082"
+        assert req2.extensions["sni_hostname"] == "xy106x108x58x40xy.mcdn.bilivideo.cn"
+
+        # 3. Non-HTTPS, non-MCDN high port, and ANY non-public resolved IP are blocked pre-connect
+        before_count = len(inner_requests)
+        for blocked_url in (
+            "http://upos-sz-mirrorcoso1.bilivideo.com/v.m4s",
+            "https://upos-sz-mirrorcoso1.bilivideo.com:8082/v.m4s",
+            "https://evil-rebind.mcdn.bilivideo.cn:8082/a.m4s",
+            "https://loopback.mcdn.bilivideo.cn:8082/a.m4s",
+            "https://cgnat.mcdn.bilivideo.cn:8082/a.m4s",
+            "https://linklocal.mcdn.bilivideo.cn:8082/a.m4s",
+            "https://ipv6local.mcdn.bilivideo.cn:8082/a.m4s",
+            "https://ipv6mapped.mcdn.bilivideo.cn:8082/a.m4s",
+        ):
+            with pytest.raises(CollectorError, match="video_download_network_forbidden"):
+                await client.get(blocked_url)
+        assert len(inner_requests) == before_count
+
+    # 4. In _download_cdn_stream, DNS SSRF on candidate 0 fails over cleanly to valid candidate 1
+    seen_http_hosts: list[str] = []
+
+    def cdn_handler(request: httpx.Request) -> httpx.Response:
+        seen_http_hosts.append(request.url.host)
+        return httpx.Response(200, content=b"clean-cdn")
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(cdn_handler))
+    collector = BiliCollector(
+        min_interval=0.0,
+        temp_dir=tmp_path / "dns_failover",
+        http_client=mock_client,
+        dns_resolver=fake_dns,
+    )
+    dest = tmp_path / "dns_track.m4s"
+    try:
+        written = await collector._download_cdn_stream(
+            [
+                "https://evil-rebind.mcdn.bilivideo.cn:8082/a.m4s",
+                "https://upos-sz-mirrorcoso1.bilivideo.com/a.m4s",
+            ],
+            dest,
+            max_bytes=1024,
+        )
+        assert written == len(b"clean-cdn")
+        assert seen_http_hosts == ["upos-sz-mirrorcoso1.bilivideo.com"]
+
+        # When ALL candidates resolve to non-public IPs -> video_download_network_forbidden
+        with pytest.raises(CollectorError, match="video_download_network_forbidden"):
+            await collector._download_cdn_stream(
+                ["https://loopback.mcdn.bilivideo.cn:8082/a.m4s"],
+                dest,
+                max_bytes=1024,
+            )
+    finally:
+        await collector.close()
+        await mock_client.aclose()
+
+
+async def test_ytdlp_fallback_prefers_official_cdn_and_skips_pcdn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When playurl fails and yt-dlp fallback runs, format selector prefers official mirrors."""
+    captured_argvs: list[list[str]] = []
+
+    def fail_playurl(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    async def fake_exec(
+        argv: list[str], *, cwd: Path, env: dict[str, str], wait_limit: float
+    ) -> tuple[int, bytes, bytes]:
+        _ = env, wait_limit
+        tool = Path(argv[0]).name
+        if "yt-dlp" in tool or "yt_dlp" in " ".join(argv):
+            captured_argvs.append(argv)
+            out_template = argv[argv.index("-o") + 1]
+            out_path = Path(out_template.replace("%(ext)s", "mp4"))
+            await asyncio.to_thread(out_path.write_bytes, b"\x00\x00\x00\x18ftypmp42" + b"Y" * 512)
+            return 0, b"", b""
+        if tool == "ffmpeg":
+            await asyncio.to_thread(Path(argv[-1]).write_bytes, b"staged-media-bytes")
+            return 0, b"", b""
+        if tool == "ffprobe":
+            return (
+                0,
+                json.dumps({"format": {"duration": "60.0", "format_name": "mp4"}}).encode(),
+                b"",
+            )
+        raise AssertionError(f"Unexpected argv: {argv}")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fail_playurl))
+    collector = BiliCollector(min_interval=0.0, temp_dir=tmp_path / "ytdlp_fb", http_client=client)
+    monkeypatch.setattr(collector, "_exec_bounded", fake_exec)
+    try:
+        res_v = await collector.video_fetch({"bvid": TEST_BVID, "mode": "video_mp4"})
+        assert res_v["mode"] == "video_mp4"
+        await collector.media_release({"media_id": res_v["media_id"]})
+
+        res_a = await collector.video_fetch({"bvid": TEST_BVID, "mode": "audio_keyframes"})
+        assert res_a["mode"] == "audio_keyframes"
+        await collector.media_release({"media_id": res_a["media_id"]})
+
+        assert len(captured_argvs) == 2
+        v_argv, a_argv = captured_argvs
+        assert v_argv[v_argv.index("--format") + 1] == MEDIA_YTDLP_VIDEO_FORMAT
+        assert a_argv[a_argv.index("--format") + 1] == MEDIA_YTDLP_AUDIO_FORMAT
+        assert v_argv[v_argv.index("--retries") + 1] == "1"
+        assert a_argv[a_argv.index("--retries") + 1] == "1"
+        assert "bilivideo" in MEDIA_YTDLP_VIDEO_FORMAT and "akamaized" in MEDIA_YTDLP_VIDEO_FORMAT
+        assert "mcdn" in MEDIA_YTDLP_VIDEO_FORMAT
+    finally:
+        await collector.close()
+        await client.aclose()
+
+
+async def test_cdn_redirect_set_cookie_never_leaks_to_next_hop_or_pinned_transport(
+    tmp_path: Path,
+) -> None:
+    """302 + Set-Cookie on CDN hop 0 (or pre-existing CookieJar) leaks ZERO Cookie/Origin."""
+    seen_hops: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hops.append((str(request.url), {k.lower(): v for k, v in request.headers.items()}))
+        if request.url.path == "/hop0":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://upos-sz-mirrorcoso1.bilivideo.com/hop1",
+                    "Set-Cookie": "track=leak; Domain=.bilivideo.com; Path=/",
+                },
+            )
+        if request.url.path == "/hop1":
+            return httpx.Response(
+                200,
+                content=b"cookie-free-bytes",
+                headers={"Set-Cookie": "after=leak2; Domain=.bilivideo.com; Path=/"},
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    # Pre-seed the mutable CookieJar to simulate prior Set-Cookie on the shared client.
+    client.cookies.set("SESSDATA", "preseeded-secret", domain=".bilivideo.com", path="/")
+    collector = BiliCollector(
+        min_interval=0.0, temp_dir=tmp_path / "cookie_iso", http_client=client
+    )
+    dest = tmp_path / "clean.m4s"
+    try:
+        written = await collector._download_cdn_stream(
+            ["https://upos-sz-mirrorhwo1.bilivideo.com/hop0"],
+            dest,
+            max_bytes=1024,
+        )
+        assert written == len(b"cookie-free-bytes")
+        assert len(seen_hops) == 2
+        for _, hdrs in seen_hops:
+            assert "cookie" not in hdrs
+            assert "origin" not in hdrs
+        assert len(client.cookies) == 0
+    finally:
+        await collector.close()
+        await client.aclose()
+
+    # Defense-in-depth: _PinnedPublicTransport strips Cookie & Origin for CDN hosts too.
+    recorded: list[httpx.Request] = []
+
+    class RecordingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            recorded.append(request)
+            return httpx.Response(200, content=b"ok")
+
+    async def fake_dns(host: str, port: int) -> list[str]:
+        _ = host, port
+        return ["116.196.147.62"]
+
+    transport = _PinnedPublicTransport(inner=RecordingTransport(), dns_resolver=fake_dns)
+    async with httpx.AsyncClient(transport=transport, follow_redirects=False) as pinned_client:
+        await pinned_client.get(
+            "https://upos-sz-mirrorcoso1.bilivideo.com/v.m4s",
+            headers={"Cookie": "SESSDATA=must-strip", "Origin": "https://www.bilibili.com"},
+        )
+        # Non-CDN API host retains explicit Cookie + Origin headers as required.
+        await pinned_client.get(
+            "https://api.bilibili.com/x/web-interface/nav",
+            headers={"Cookie": "SESSDATA=api-ok", "Origin": "https://www.bilibili.com"},
+        )
+    cdn_hdrs = {k.lower(): v for k, v in recorded[0].headers.items()}
+    api_hdrs = {k.lower(): v for k, v in recorded[1].headers.items()}
+    assert "cookie" not in cdn_hdrs and "origin" not in cdn_hdrs
+    assert api_hdrs["cookie"] == "SESSDATA=api-ok"
+    assert api_hdrs["origin"] == "https://www.bilibili.com"
+
+
+async def test_download_dash_candidates_wall_clock_cap_and_partial_file_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify bounded wall-clock cap on _download_dash_candidates and zero lingering temp files."""
+    # 1. Wall-clock cap stops multi-track stalls swiftly and removes partial dest
+    import time
+
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        await asyncio.sleep(5.0)
+        return httpx.Response(200, content=b"too-late")
+
+    slow_client = httpx.AsyncClient(transport=httpx.MockTransport(slow_handler))
+    slow_collector = BiliCollector(
+        min_interval=0.0, temp_dir=tmp_path / "slow_jobs", http_client=slow_client
+    )
+    slow_dest = tmp_path / "stalled.m4s"
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(CollectorError, match="video_download_timeout"):
+            await slow_collector._download_dash_candidates(
+                [
+                    {"urls": ["https://upos-sz-mirrorcoso1.bilivideo.com/t0.m4s"]},
+                    {"urls": ["https://upos-sz-estgoss.bilivideo.com/t1.m4s"]},
+                ],
+                slow_dest,
+                max_bytes=1024,
+                max_total_seconds=0.15,
+            )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert not slow_dest.exists()
+    finally:
+        await slow_collector.close()
+        await slow_client.aclose()
+
+    # 2. Partial dest is unlinked on video_download_size and mid-stream CancelledError
+    chunk_started = asyncio.Event()
+
+    class OversizeStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"A" * 600
+            yield b"B" * 600
+
+        async def aclose(self) -> None:
+            return None
+
+    class CancelStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"C" * 200
+            chunk_started.set()
+            await asyncio.sleep(5.0)
+
+        async def aclose(self) -> None:
+            return None
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/oversize":
+            return httpx.Response(200, stream=OversizeStream())
+        if request.url.path == "/cancel":
+            return httpx.Response(200, stream=CancelStream())
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    stream_client = httpx.AsyncClient(transport=httpx.MockTransport(stream_handler))
+    stream_collector = BiliCollector(
+        min_interval=0.0, temp_dir=tmp_path / "stream_jobs", http_client=stream_client
+    )
+    oversize_dest = tmp_path / "oversize.m4s"
+    cancel_dest = tmp_path / "cancel.m4s"
+    try:
+        with pytest.raises(CollectorError, match="video_download_size"):
+            await stream_collector._download_cdn_stream(
+                ["https://upos-sz-mirrorcoso1.bilivideo.com/oversize"],
+                oversize_dest,
+                max_bytes=1000,
+            )
+        assert not oversize_dest.exists()
+
+        task = asyncio.create_task(
+            stream_collector._download_cdn_stream(
+                ["https://upos-sz-mirrorcoso1.bilivideo.com/cancel"],
+                cancel_dest,
+                max_bytes=10_000,
+            )
+        )
+        await asyncio.wait_for(chunk_started.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not cancel_dest.exists()
+    finally:
+        await stream_collector.close()
+        await stream_client.aclose()
+
+    # 3. durl video_download_size + mode="auto" fallback leaves ZERO staged.mp4 in job_dir
+    durl_job_files_during_audio: list[str] = []
+
+    def durl_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.bilibili.com":
+            if request.url.path == "/x/web-interface/nav":
+                return _wbi_nav_response()
+            if request.url.path == "/x/web-interface/view":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "bvid": TEST_BVID,
+                            "cid": 7777,
+                            "duration": 120,
+                            "pages": [{"page": 1, "cid": 7777, "duration": 120}],
+                        },
+                    },
+                )
+            if request.url.path == "/x/player/wbi/playurl":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "durl": [
+                                {"url": "https://upos-sz-mirrorcoso1.bilivideo.com/big_durl.mp4"}
+                            ]
+                        },
+                    },
+                )
+            if request.url.path == "/x/player/videoshot":
+                return httpx.Response(200, json={"code": 0, "data": {"image": []}})
+        if request.url.path == "/big_durl.mp4":
+            return httpx.Response(200, stream=OversizeStream())
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    async def fake_durl_exec(
+        argv: list[str], *, cwd: Path, env: dict[str, str], wait_limit: float
+    ) -> tuple[int, bytes, bytes]:
+        _ = env, wait_limit
+        tool = Path(argv[0]).name
+        if "yt-dlp" in tool or "yt_dlp" in " ".join(argv):
+            names = await asyncio.to_thread(lambda: sorted(p.name for p in cwd.iterdir()))
+            durl_job_files_during_audio.extend(names)
+            out_template = argv[argv.index("-o") + 1]
+            out_path = Path(out_template.replace("%(ext)s", "m4a"))
+            await asyncio.to_thread(out_path.write_bytes, b"audio-raw")
+            return 0, b"", b""
+        if tool == "ffmpeg":
+            await asyncio.to_thread(Path(argv[-1]).write_bytes, b"ID3-audio-bytes")
+            return 0, b"", b""
+        if tool == "ffprobe":
+            return (
+                0,
+                json.dumps({"format": {"duration": "120.0", "format_name": "mp3"}}).encode(),
+                b"",
+            )
+        raise AssertionError(f"Unexpected argv: {argv}")
+
+    durl_client = httpx.AsyncClient(transport=httpx.MockTransport(durl_handler))
+    durl_collector = BiliCollector(
+        min_interval=0.0, temp_dir=tmp_path / "durl_jobs", http_client=durl_client
+    )
+    monkeypatch.setattr(durl_collector, "_exec_bounded", fake_durl_exec)
+    try:
+        res = await durl_collector.video_fetch(
+            {"bvid": TEST_BVID, "mode": "auto", "max_video_bytes": 1024}
+        )
+        assert res["mode"] == "audio_keyframes"
+        assert "staged.mp4" not in durl_job_files_during_audio
+    finally:
+        await durl_collector.close()
+        await durl_client.aclose()

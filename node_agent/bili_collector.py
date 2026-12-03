@@ -5,19 +5,24 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import functools
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import math
 import os
 import re
 import shutil
+import socket
+import ssl
 import stat
 import sys
 import time
 import uuid
 import warnings
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -145,8 +150,40 @@ DYNAMIC_PIC_HOST_RE = re.compile(
 )
 DYNAMIC_PIC_PATH_RE = re.compile(r"^/bfs/[A-Za-z0-9_./@-]+$")
 BILIVIDEO_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.bilivideo\.(?:com|cn)$")
+MCDN_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.mcdn\.bilivideo\.(?:com|cn)$")
+MCDN_EMBEDDED_IPV4_RE = re.compile(
+    r"^xy(\d{1,3})x(\d{1,3})x(\d{1,3})x(\d{1,3})xy\.mcdn\.bilivideo\.(?:com|cn)$"
+)
 AKAMAI_CDN_HOST_RE = re.compile(r"^upos-[a-z0-9-]+\.akamaized\.net$")
 BVID_RE = re.compile(r"^BV[1-9A-HJ-NP-Za-km-z]{10}$")
+
+_IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_DnsResolver = Callable[[str, int], Awaitable[Sequence[Any]]]
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_RELAY_6TO4_NET = ipaddress.ip_network("192.88.99.0/24")
+_BLOCKED_DNS_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata",
+        "metadata.goog",
+        "metadata.google.internal",
+        "instance-data",
+    }
+)
+_BLOCKED_DNS_SUFFIXES: tuple[str, ...] = (
+    ".local",
+    ".localhost",
+    ".internal",
+    ".invalid",
+    ".arpa",
+    ".lan",
+    ".localdomain",
+    ".intranet",
+    ".corp",
+    ".home",
+)
 
 WBI_MIXIN = (
     46,
@@ -233,7 +270,38 @@ STORYBOARD_MAX_VIDEO_BYTES = 40 * 1024 * 1024
 STORYBOARD_MAX_JPEG_BYTES = 245_760
 STORYBOARD_CELL_W = 320
 STORYBOARD_CELL_H = 180
-STORYBOARD_YTDLP_FORMAT = "worstvideo[ext=mp4][height<=480]/worstvideo[height<=480]"
+_YTDLP_OFFICIAL_CDN_FILTER = (
+    "url~='^https://(([a-z0-9-]+[.])+bilivideo[.](com|cn)"
+    "|upos-[a-z0-9-]+[.]akamaized[.]net)(:443)?/'"
+)
+_YTDLP_NON_MCDN_FILTER = "url!*='.mcdn.bilivideo.'"
+_YTDLP_MCDN_CDN_FILTER = (
+    "url~='^https://([a-z0-9-]+[.])+mcdn[.]bilivideo[.](com|cn)(:(443|[1-9][0-9]{3,4}))?/'"
+)
+STORYBOARD_YTDLP_FORMAT = (
+    f"worstvideo[ext=mp4][height<=480][{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"/worstvideo[ext=mp4][height<=480][{_YTDLP_MCDN_CDN_FILTER}]"
+    f"/worstvideo[height<=480][{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"/worstvideo[height<=480][{_YTDLP_MCDN_CDN_FILTER}]"
+)
+MEDIA_YTDLP_AUDIO_FORMAT = (
+    f"worstaudio[ext=m4a][{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"/worstaudio[ext=m4a][{_YTDLP_MCDN_CDN_FILTER}]"
+    f"/worstaudio[{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"/worstaudio[{_YTDLP_MCDN_CDN_FILTER}]"
+)
+MEDIA_YTDLP_VIDEO_FORMAT = (
+    f"worstvideo[ext=mp4][height<=480][{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"+worstaudio[ext=m4a][{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"/worstvideo[ext=mp4][height<=480][{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"+worstaudio[ext=m4a][{_YTDLP_MCDN_CDN_FILTER}]"
+    f"/worstvideo[ext=mp4][height<=480][{_YTDLP_MCDN_CDN_FILTER}]"
+    f"+worstaudio[ext=m4a][{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"/worstvideo[ext=mp4][height<=480][{_YTDLP_MCDN_CDN_FILTER}]"
+    f"+worstaudio[ext=m4a][{_YTDLP_MCDN_CDN_FILTER}]"
+    f"/worst[ext=mp4][height<=480][{_YTDLP_OFFICIAL_CDN_FILTER}][{_YTDLP_NON_MCDN_FILTER}]"
+    f"/worst[ext=mp4][height<=480][{_YTDLP_MCDN_CDN_FILTER}]"
+)
 STORYBOARD_YTDLP_MAX_SECONDS = 15 * 60
 STORYBOARD_MAX_SECONDS_CAP = 24 * 60 * 60
 VIDEOSHOT_MAX_SHEETS = 1000
@@ -249,11 +317,16 @@ MEDIA_DEFAULT_MAX_AUDIO_BYTES = 18 * 1024 * 1024
 MEDIA_HARD_MAX_AUDIO_BYTES = 20 * 1024 * 1024
 MEDIA_MUX_HEADROOM_BYTES = 1 * 1024 * 1024
 MEDIA_RAW_AUDIO_CAP_BYTES = 96 * 1024 * 1024
-CDN_MAX_REDIRECTS = 3
+CDN_MAX_REDIRECTS = 2
 CDN_MAX_CHUNKS = 256
 CDN_TRANSIENT_RETRIES = 2
 CDN_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504, 567})
 CDN_FAILOVER_STATUSES = frozenset({403, 404, 410, 416})
+CDN_STREAM_DEFAULT_MAX_SECONDS = 90.0
+MEDIA_DASH_TOTAL_DOWNLOAD_SECONDS = 120.0
+MEDIA_AUDIO_TOTAL_DOWNLOAD_SECONDS = 90.0
+MCDN_MIN_HIGH_PORT = 1024
+MCDN_MAX_HIGH_PORT = 65535
 
 _COOKIE_KEY_MAP = {
     "sessdata": "SESSDATA",
@@ -747,11 +820,265 @@ def _validate_dynamic_pic_url(raw_url: Any, *, allow_http: bool = False) -> str:
     return url
 
 
+def _is_public_ip(ip: _IPAddress) -> bool:
+    """Return True only for globally routable unicast public IPv4/IPv6 addresses."""
+    if (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip not in _CGNAT_NET and ip not in _BENCHMARK_NET and ip not in _RELAY_6TO4_NET
+    return not (
+        ip.is_site_local
+        or ip.ipv4_mapped is not None
+        or ip.sixtofour is not None
+        or ip.teredo is not None
+    )
+
+
+def _extract_ip_from_entry(entry: Any) -> _IPAddress:
+    if isinstance(entry, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        return entry
+    if isinstance(entry, str):
+        raw = entry.strip()
+        if not raw or "%" in raw:
+            raise CollectorError("video_download_network_forbidden")
+        return ipaddress.ip_address(raw)
+    if isinstance(entry, tuple) and len(entry) >= 5 and isinstance(entry[4], tuple) and entry[4]:
+        raw = str(entry[4][0]).strip()
+        if not raw or "%" in raw:
+            raise CollectorError("video_download_network_forbidden")
+        return ipaddress.ip_address(raw)
+    raise CollectorError("video_download_network_forbidden")
+
+
+async def _resolve_public_ips(
+    host: str,
+    port: int,
+    *,
+    resolver: _DnsResolver | None = None,
+) -> tuple[_IPAddress, ...]:
+    """Resolve `host` and require EVERY returned IP to be globally public (SSRF-safe).
+
+    Raises CollectorError("video_download_network_forbidden") for blocked hostnames or
+    any non-public IP; raises OSError if DNS lookup fails transiently.
+    """
+    clean_host = str(host or "").strip().lower().rstrip(".")
+    if (
+        not clean_host
+        or "%" in clean_host
+        or clean_host in _BLOCKED_DNS_HOSTS
+        or clean_host.endswith(_BLOCKED_DNS_SUFFIXES)
+    ):
+        raise CollectorError("video_download_network_forbidden")
+
+    try:
+        literal = ipaddress.ip_address(clean_host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not _is_public_ip(literal):
+            raise CollectorError("video_download_network_forbidden")
+        return (literal,)
+
+    if resolver is not None:
+        entries = await resolver(clean_host, port)
+    else:
+        entries = await asyncio.get_running_loop().getaddrinfo(
+            clean_host, port, type=socket.SOCK_STREAM
+        )
+
+    v4_ips: dict[_IPAddress, None] = {}
+    v6_ips: dict[_IPAddress, None] = {}
+    for entry in entries or ():
+        try:
+            ip = _extract_ip_from_entry(entry)
+        except (ValueError, CollectorError):
+            raise CollectorError("video_download_network_forbidden") from None
+        if not _is_public_ip(ip):
+            raise CollectorError("video_download_network_forbidden")
+        if isinstance(ip, ipaddress.IPv4Address):
+            v4_ips[ip] = None
+        else:
+            v6_ips[ip] = None
+
+    ordered = (*v4_ips, *v6_ips)
+    if not ordered:
+        raise OSError("dns_empty_result")
+    return ordered
+
+
+@functools.lru_cache(maxsize=1)
+def _get_default_ssl_context() -> ssl.SSLContext:
+    """Cache the default TLS CA context so bundles aren't reloaded per connection."""
+    return ssl.create_default_context()
+
+
+def _build_pinned_request(
+    request: httpx.Request,
+    pinned_ip: _IPAddress,
+    *,
+    original_host: str,
+    port: int,
+) -> httpx.Request:
+    """Clone a request targeting a verified public IP with original Host header and TLS SNI."""
+    host_display = (
+        f"[{original_host}]"
+        if ":" in original_host and not original_host.startswith("[")
+        else original_host
+    )
+    host_header = host_display if port == 443 else f"{host_display}:{port}"
+    pinned_url = request.url.copy_with(
+        host=str(pinned_ip),
+        port=None if port == 443 else port,
+    )
+    headers = httpx.Headers(request.headers)
+    if _is_allowed_cdn_host(original_host):
+        headers.pop("cookie", None)
+        headers.pop("origin", None)
+    headers["Host"] = host_header
+    headers["Connection"] = "close"
+
+    extensions = dict(request.extensions)
+    extensions["sni_hostname"] = original_host
+
+    return httpx.Request(
+        method=request.method,
+        url=pinned_url,
+        headers=headers,
+        stream=request.stream,
+        extensions=extensions,
+    )
+
+
+class _PinnedPublicTransport(httpx.AsyncBaseTransport):
+    """HTTPS-only transport pinning every socket to verified public IPs with TLS SNI."""
+
+    def __init__(
+        self,
+        *,
+        inner: httpx.AsyncBaseTransport | None = None,
+        dns_resolver: _DnsResolver | None = None,
+        max_connections: int = 16,
+    ) -> None:
+        self._owns_inner = inner is None
+        self._inner = (
+            inner
+            if inner is not None
+            else httpx.AsyncHTTPTransport(
+                verify=_get_default_ssl_context(),
+                trust_env=False,
+                http1=True,
+                http2=False,
+                limits=httpx.Limits(
+                    max_connections=max_connections,
+                    max_keepalive_connections=0,
+                    keepalive_expiry=0.0,
+                ),
+                retries=0,
+            )
+        )
+        self._dns_resolver = dns_resolver
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        scheme = request.url.scheme.lower()
+        if scheme != "https":
+            raise CollectorError("video_download_network_forbidden")
+        original_host = (request.url.host or "").strip().lower().rstrip(".")
+        if not original_host:
+            raise CollectorError("video_download_network_forbidden")
+        port = request.url.port if request.url.port is not None else 443
+        if not (
+            port == 443
+            or (
+                _is_allowed_mcdn_host(original_host)
+                and MCDN_MIN_HIGH_PORT <= port <= MCDN_MAX_HIGH_PORT
+            )
+        ):
+            raise CollectorError("video_download_network_forbidden")
+
+        connect_timeout: float | None = None
+        timeout_ext = request.extensions.get("timeout")
+        if isinstance(timeout_ext, dict):
+            raw_ct = timeout_ext.get("connect")
+            if isinstance(raw_ct, (int, float)) and not isinstance(raw_ct, bool) and raw_ct > 0:
+                connect_timeout = float(raw_ct)
+
+        try:
+            if connect_timeout is not None:
+                async with asyncio.timeout(connect_timeout):
+                    ips = await _resolve_public_ips(
+                        original_host, port, resolver=self._dns_resolver
+                    )
+            else:
+                ips = await _resolve_public_ips(original_host, port, resolver=self._dns_resolver)
+        except TimeoutError:
+            raise httpx.ConnectTimeout("DNS resolution timed out", request=request) from None
+        except OSError:
+            raise httpx.ConnectError("DNS resolution failed", request=request) from None
+
+        replayable = isinstance(request.stream, httpx.ByteStream)
+        candidates = ips[:4] if replayable else ips[:1]
+        last_exc: Exception | None = None
+        for ip in candidates:
+            pinned = _build_pinned_request(
+                request,
+                ip,
+                original_host=original_host,
+                port=port,
+            )
+            try:
+                return await self._inner.handle_async_request(pinned)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        raise httpx.ConnectError("No reachable public IP", request=request)
+
+    async def aclose(self) -> None:
+        if self._owns_inner:
+            await self._inner.aclose()
+
+
+def _is_allowed_mcdn_host(host: str) -> bool:
+    """Return True for official *.mcdn.bilivideo.(com|cn) hosts with public embedded IPv4."""
+    normalized = str(host or "").lower()
+    if not normalized or not MCDN_HOST_RE.fullmatch(normalized):
+        return False
+    embedded = MCDN_EMBEDDED_IPV4_RE.fullmatch(normalized)
+    if embedded is not None:
+        octets = tuple(int(part) for part in embedded.groups())
+        if any(val > 255 for val in octets):
+            return False
+        ip = ipaddress.IPv4Address(f"{octets[0]}.{octets[1]}.{octets[2]}.{octets[3]}")
+        if not _is_public_ip(ip):
+            return False
+    return True
+
+
 def _is_allowed_cdn_host(host: str) -> bool:
     normalized = str(host or "").lower()
     if not normalized:
         return False
+    if MCDN_HOST_RE.fullmatch(normalized):
+        return _is_allowed_mcdn_host(normalized)
     return bool(BILIVIDEO_HOST_RE.fullmatch(normalized) or AKAMAI_CDN_HOST_RE.fullmatch(normalized))
+
+
+def _is_allowed_cdn_port(host: str, port: int | None) -> bool:
+    if port in {None, 443}:
+        return True
+    return (
+        _is_allowed_mcdn_host(host)
+        and isinstance(port, int)
+        and MCDN_MIN_HIGH_PORT <= port <= MCDN_MAX_HIGH_PORT
+    )
 
 
 def _validate_cdn_url(raw_url: Any) -> str:
@@ -772,13 +1099,24 @@ def _validate_cdn_url(raw_url: Any) -> str:
     if (
         parsed.scheme != "https"
         or not _is_allowed_cdn_host(host)
-        or port not in {None, 443}
+        or not _is_allowed_cdn_port(host, port)
         or parsed.username is not None
         or parsed.password is not None
         or parsed.fragment
     ):
         raise CollectorError("video_download_network_forbidden")
     return raw_url
+
+
+def _cdn_url_priority(url: str) -> tuple[int, int]:
+    """Prefer official :443 direct mirrors first, then :443 mirrorhw, then official MCDN."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if MCDN_HOST_RE.fullmatch(host):
+        return (1, 0 if port in {None, 443} else 1)
+    is_hw_mirror = "mirrorhw" in host
+    return (0, 1 if is_hw_mirror else 0)
 
 
 def _checked_positive_number(value: Any) -> float | None:
@@ -831,6 +1169,7 @@ def _extract_allowed_cdn_urls(stream: dict[str, Any]) -> tuple[list[str], bool]:
             allowed.append(_validate_cdn_url(candidate))
         except CollectorError:
             continue
+    allowed.sort(key=_cdn_url_priority)
     return allowed, True
 
 
@@ -908,7 +1247,7 @@ def _parse_content_range(header_value: str | None) -> tuple[int | None, int | No
     return start, end, total
 
 
-def _select_dash_audio(dash: dict[str, Any], duration: float) -> dict[str, Any]:
+def _rank_dash_audios(dash: dict[str, Any], duration: float) -> list[dict[str, Any]]:
     raw_audios = dash.get("audio") if isinstance(dash, dict) else None
     audios: list[tuple[float, float, dict[str, Any]]] = []
     had_raw_audio = False
@@ -940,15 +1279,21 @@ def _select_dash_audio(dash: dict[str, Any], duration: float) -> dict[str, Any]:
         if had_raw_audio:
             raise CollectorError("video_download_cdn_host_blocked")
         raise CollectorError("video_download_no_audio_track")
-    return min(audios, key=lambda item: (item[0], item[1]))[2]
+    audios.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in audios]
 
 
-def _select_dash_pair(
-    dash: dict[str, Any], duration: float, *, max_video_bytes: int
-) -> dict[str, Any]:
-    best_audio = _select_dash_audio(dash, duration)
-    audio_cost = best_audio["est_bytes"]
+def _select_dash_audio(dash: dict[str, Any], duration: float) -> dict[str, Any]:
+    return _rank_dash_audios(dash, duration)[0]
 
+
+def _rank_dash_videos(
+    dash: dict[str, Any],
+    duration: float,
+    *,
+    audio_cost: float,
+    max_video_bytes: int,
+) -> list[dict[str, Any]]:
     raw_videos = dash.get("video") if isinstance(dash, dict) else None
     video_options: list[tuple[int, int, float, float, float, dict[str, Any]]] = []
     had_valid_dim_with_urls = False
@@ -1008,8 +1353,27 @@ def _select_dash_pair(
             raise CollectorError("video_download_cdn_host_blocked")
         raise CollectorError("video_download_format")
 
-    best_video = min(video_options, key=lambda item: item[:5])[5]
-    return {"video": best_video, "audio": best_audio}
+    video_options.sort(key=lambda item: item[:5])
+    return [item[5] for item in video_options]
+
+
+def _select_dash_pair(
+    dash: dict[str, Any], duration: float, *, max_video_bytes: int
+) -> dict[str, Any]:
+    audios = _rank_dash_audios(dash, duration)
+    best_audio = audios[0]
+    videos = _rank_dash_videos(
+        dash,
+        duration,
+        audio_cost=best_audio["est_bytes"],
+        max_video_bytes=max_video_bytes,
+    )
+    return {
+        "video": videos[0],
+        "audio": best_audio,
+        "videos": videos,
+        "audios": audios,
+    }
 
 
 def _slice_bulky_envelope(path: str, obj: dict[str, Any]) -> dict[str, Any]:
@@ -1067,6 +1431,7 @@ class BiliCollector:
         min_interval: float = 1.2,
         temp_dir: Path = Path("/tmp/node_bili_jobs"),
         http_client: httpx.AsyncClient | None = None,
+        dns_resolver: _DnsResolver | None = None,
         yt_dlp_bin: str | None = None,
         ffprobe_bin: str = "ffprobe",
         ffmpeg_bin: str = "ffmpeg",
@@ -1075,10 +1440,13 @@ class BiliCollector:
         self.min_interval = max(0.0, float(min_interval))
         self.temp_dir = Path(temp_dir)
         self._owns_client = http_client is None
+        self._dns_resolver = dns_resolver
         self._http = http_client or httpx.AsyncClient(
+            transport=_PinnedPublicTransport(dns_resolver=dns_resolver),
             trust_env=False,
             follow_redirects=False,
             timeout=httpx.Timeout(15.0, connect=5.0),
+            event_hooks={"response": [self._clear_http_cookies]},
         )
         self._yt_dlp_bin = yt_dlp_bin
         self._ffprobe_bin = ffprobe_bin
@@ -1133,6 +1501,17 @@ class BiliCollector:
     @staticmethod
     def _unlink_sync(path: Path) -> None:
         path.unlink(missing_ok=True)
+
+    async def _shielded_unlink(self, path: Path) -> None:
+        wipe = asyncio.create_task(asyncio.to_thread(self._unlink_sync, path))
+        try:
+            await asyncio.shield(wipe)
+        except asyncio.CancelledError:
+            await wipe
+            raise
+
+    async def _clear_http_cookies(self, _response: httpx.Response) -> None:
+        self._http.cookies.clear()
 
     @staticmethod
     def _rmtree_sync(path: Path) -> None:
@@ -2403,26 +2782,55 @@ class BiliCollector:
         max_bytes: int,
     ) -> tuple[bool, int, int | None, str | None]:
         """Stream one CDN URL with Range continuation, strict allowlist, ZERO cookies/Origin."""
-        current_url = _validate_cdn_url(url)
+        try:
+            current_url = _validate_cdn_url(url)
+        except CollectorError:
+            return False, 0, None, "video_download_network_forbidden"
         written = 0
         total_expected: int | None = None
-        await asyncio.to_thread(self._unlink_sync, dest)
+        completed = False
+        await self._shielded_unlink(dest)
 
-        with dest.open("wb") as out:
-            for _chunk_idx in range(CDN_MAX_CHUNKS):
-                redirects = 0
-                while True:
-                    headers = {
-                        **_cdn_headers(referer=True),
-                        "Range": f"bytes={written}-",
-                    }
-                    try:
-                        async with self._http.stream(
-                            "GET",
-                            current_url,
-                            headers=headers,
-                            follow_redirects=False,
-                        ) as resp:
+        try:
+            with dest.open("wb") as out:
+                for _chunk_idx in range(CDN_MAX_CHUNKS):
+                    redirects = 0
+                    while True:
+                        if self._dns_resolver is not None and not self._owns_client:
+                            parsed_cur = urlsplit(current_url)
+                            cur_host = (parsed_cur.hostname or "").lower()
+                            cur_port = parsed_cur.port or 443
+                            try:
+                                await _resolve_public_ips(
+                                    cur_host, cur_port, resolver=self._dns_resolver
+                                )
+                            except CollectorError:
+                                return False, written, None, "video_download_network_forbidden"
+                            except OSError:
+                                return False, written, None, "video_download_unavailable"
+                        headers = {
+                            **_cdn_headers(referer=True),
+                            "Range": f"bytes={written}-",
+                        }
+                        # Build a bare Request directly so httpx's mutable CookieJar NEVER
+                        # merges Set-Cookie values onto CDN GETs or redirected hops.
+                        req = httpx.Request("GET", current_url, headers=headers)
+                        try:
+                            resp = await self._http.send(
+                                req,
+                                stream=True,
+                                follow_redirects=False,
+                            )
+                        except CollectorError as exc:
+                            if exc.code == "video_download_network_forbidden":
+                                return False, written, None, "video_download_network_forbidden"
+                            raise
+                        except httpx.TimeoutException:
+                            return False, written, None, "video_download_timeout"
+                        except httpx.HTTPError:
+                            return False, written, None, "video_download_unavailable"
+
+                        try:
                             status = resp.status_code
                             if status in {301, 302, 303, 307, 308}:
                                 if redirects >= CDN_MAX_REDIRECTS:
@@ -2441,7 +2849,15 @@ class BiliCollector:
                                         "video_download_network_forbidden",
                                     )
                                 next_url = urljoin(current_url, loc)
-                                current_url = _validate_cdn_url(next_url)
+                                try:
+                                    current_url = _validate_cdn_url(next_url)
+                                except CollectorError:
+                                    return (
+                                        False,
+                                        written,
+                                        status,
+                                        "video_download_network_forbidden",
+                                    )
                                 redirects += 1
                                 continue
                             if status == 416 and written > 0 and total_expected is None:
@@ -2449,6 +2865,7 @@ class BiliCollector:
                                     resp.headers.get("content-range")
                                 )
                                 if unsat_total is None or unsat_total == written:
+                                    completed = True
                                     return True, written, status, None
                                 return False, written, status, "video_download_unavailable"
                             if status not in {200, 206}:
@@ -2501,21 +2918,32 @@ class BiliCollector:
                                 return False, written, status, "video_download_unavailable"
 
                             if status == 200:
-                                return written > 0, written, status, None
+                                completed = written > 0
+                                return completed, written, status, None
                             if total_expected is not None and written >= total_expected:
-                                return written > 0, written, status, None
+                                completed = written > 0
+                                return completed, written, status, None
                             if chunk_bytes == 0:
                                 if total_expected is None and written > 0:
+                                    completed = True
                                     return True, written, status, None
                                 return False, written, status, "video_download_unavailable"
                             break
-                    except CollectorError:
-                        raise
-                    except httpx.TimeoutException:
-                        return False, written, None, "video_download_timeout"
-                    except httpx.HTTPError:
-                        return False, written, None, "video_download_unavailable"
-        return False, written, None, "video_download_unavailable"
+                        except CollectorError as exc:
+                            if exc.code == "video_download_network_forbidden":
+                                return False, written, None, "video_download_network_forbidden"
+                            raise
+                        except httpx.TimeoutException:
+                            return False, written, None, "video_download_timeout"
+                        except httpx.HTTPError:
+                            return False, written, None, "video_download_unavailable"
+                        finally:
+                            await resp.aclose()
+                            self._http.cookies.clear()
+            return False, written, None, "video_download_unavailable"
+        finally:
+            if not completed:
+                await self._shielded_unlink(dest)
 
     async def _download_cdn_stream(
         self,
@@ -2523,37 +2951,59 @@ class BiliCollector:
         dest: Path,
         *,
         max_bytes: int,
+        max_total_seconds: float | None = CDN_STREAM_DEFAULT_MAX_SECONDS,
     ) -> int:
         if not urls:
             raise CollectorError("video_download_cdn_host_blocked")
         observed_statuses: list[int] = []
         observed_errors: list[str] = []
+        limit_secs = max(0.01, float(max_total_seconds)) if max_total_seconds is not None else None
 
-        for candidate in urls:
-            _validate_cdn_url(candidate)
-            for attempt in range(1 + CDN_TRANSIENT_RETRIES):
-                ok, written, status, err_code = await self._download_cdn_single(
-                    candidate, dest, max_bytes=max_bytes
-                )
-                if ok:
-                    return written
-                await asyncio.to_thread(self._unlink_sync, dest)
-                if status is not None:
-                    observed_statuses.append(status)
-                if err_code:
-                    observed_errors.append(err_code)
-                    if err_code == "video_download_network_forbidden":
-                        raise CollectorError("video_download_network_forbidden")
-                if status in CDN_FAILOVER_STATUSES:
-                    break
-                if status in CDN_TRANSIENT_STATUSES or err_code in {
-                    "video_download_timeout",
-                    "video_download_unavailable",
-                }:
-                    if attempt < CDN_TRANSIENT_RETRIES:
-                        await asyncio.sleep(0.25 * (attempt + 1))
+        try:
+            async with asyncio.timeout(limit_secs):
+                for idx, candidate in enumerate(urls):
+                    try:
+                        _validate_cdn_url(candidate)
+                    except CollectorError:
+                        observed_errors.append("video_download_network_forbidden")
                         continue
-                break
+                    has_more_candidates = idx < len(urls) - 1
+                    for attempt in range(1 + CDN_TRANSIENT_RETRIES):
+                        try:
+                            ok, written, status, err_code = await self._download_cdn_single(
+                                candidate, dest, max_bytes=max_bytes
+                            )
+                        except BaseException:
+                            await self._shielded_unlink(dest)
+                            raise
+                        if ok:
+                            return written
+                        await self._shielded_unlink(dest)
+                        if status is not None:
+                            observed_statuses.append(status)
+                        if err_code:
+                            observed_errors.append(err_code)
+                            if err_code == "video_download_network_forbidden":
+                                # Do not retry blocked redirect/host/DNS; fail over cleanly.
+                                break
+                        if status in CDN_FAILOVER_STATUSES:
+                            break
+                        if err_code == "video_download_timeout":
+                            # Fail over immediately if another mirror exists; retry once on last.
+                            if not has_more_candidates and attempt < 1:
+                                await asyncio.sleep(0.25)
+                                continue
+                            break
+                        if status in CDN_TRANSIENT_STATUSES or (
+                            err_code == "video_download_unavailable"
+                        ):
+                            if attempt < CDN_TRANSIENT_RETRIES:
+                                await asyncio.sleep(0.25 * (attempt + 1))
+                                continue
+                        break
+        except TimeoutError:
+            await self._shielded_unlink(dest)
+            raise CollectorError("video_download_timeout") from None
 
         if 567 in observed_statuses:
             raise CollectorError("video_download_cdn_http_567", upstream_status=567)
@@ -2563,6 +3013,57 @@ class BiliCollector:
             raise CollectorError("video_download_cdn_http_5xx")
         if "video_download_timeout" in observed_errors:
             raise CollectorError("video_download_timeout")
+        if "video_download_network_forbidden" in observed_errors:
+            raise CollectorError("video_download_network_forbidden")
+        raise CollectorError("video_download_unavailable")
+
+    async def _download_dash_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        dest: Path,
+        *,
+        max_bytes: int,
+        max_total_seconds: float = CDN_STREAM_DEFAULT_MAX_SECONDS,
+    ) -> int:
+        """Try ranked DASH tracks in priority order within a bounded wall-clock deadline."""
+        first_non_size_err: CollectorError | None = None
+        saw_size_err = False
+        budget_secs = max(0.01, float(max_total_seconds))
+        deadline = time.monotonic() + budget_secs
+        try:
+            async with asyncio.timeout(budget_secs):
+                for track in candidates:
+                    remaining_secs = deadline - time.monotonic()
+                    if remaining_secs <= 0:
+                        raise TimeoutError
+                    try:
+                        return await self._download_cdn_stream(
+                            track["urls"],
+                            dest,
+                            max_bytes=max_bytes,
+                            max_total_seconds=remaining_secs,
+                        )
+                    except CollectorError as exc:
+                        await self._shielded_unlink(dest)
+                        if exc.code == "video_download_timeout" and time.monotonic() >= deadline:
+                            raise
+                        if exc.code == "video_download_size":
+                            saw_size_err = True
+                            continue
+                        if first_non_size_err is None:
+                            first_non_size_err = exc
+                        continue
+        except TimeoutError:
+            await self._shielded_unlink(dest)
+            raise CollectorError("video_download_timeout") from None
+        except BaseException:
+            await self._shielded_unlink(dest)
+            raise
+
+        if first_non_size_err is not None:
+            raise first_non_size_err
+        if saw_size_err:
+            raise CollectorError("video_download_size")
         raise CollectorError("video_download_unavailable")
 
     async def _mux_video_mp4(
@@ -2811,11 +3312,7 @@ class BiliCollector:
     ) -> Path:
         cookie_path = job_dir / "cookies.txt"
         out_prefix = "audio_dl" if audio_only else "video_dl"
-        fmt = (
-            "worstaudio[ext=m4a]/worstaudio"
-            if audio_only
-            else "worstvideo[ext=mp4][height<=480]+worstaudio[ext=m4a]/worst[ext=mp4][height<=480]"
-        )
+        fmt = MEDIA_YTDLP_AUDIO_FORMAT if audio_only else MEDIA_YTDLP_VIDEO_FORMAT
         cmd = [
             *self._resolve_yt_dlp_cmd(),
             "--no-playlist",
@@ -2831,11 +3328,11 @@ class BiliCollector:
             "--no-write-auto-subs",
             "--no-cache-dir",
             "--retries",
-            "0",
+            "1",
             "--fragment-retries",
-            "0",
+            "1",
             "--extractor-retries",
-            "0",
+            "1",
             "--socket-timeout",
             "15",
             "--user-agent",
@@ -2904,6 +3401,7 @@ class BiliCollector:
         video_part = job_dir / "video.m4s"
         audio_part = job_dir / "audio.m4s"
         out_mp4 = job_dir / "staged.mp4"
+        succeeded = False
         try:
             used_playurl = False
             if isinstance(play_data, dict):
@@ -2917,18 +3415,24 @@ class BiliCollector:
                         else 0
                     )
                     budget = max_video_bytes - headroom
-                    audio_bytes = await self._download_cdn_stream(
-                        selected["audio"]["urls"],
+                    download_deadline = time.monotonic() + MEDIA_DASH_TOTAL_DOWNLOAD_SECONDS
+                    audio_bytes = await self._download_dash_candidates(
+                        selected["audios"],
                         audio_part,
                         max_bytes=budget,
+                        max_total_seconds=max(0.01, download_deadline - time.monotonic()),
                     )
                     remaining = budget - audio_bytes
                     if remaining <= 0:
                         raise CollectorError("video_download_size")
-                    await self._download_cdn_stream(
-                        selected["video"]["urls"],
+                    video_time_budget = download_deadline - time.monotonic()
+                    if video_time_budget <= 0:
+                        raise CollectorError("video_download_timeout")
+                    await self._download_dash_candidates(
+                        selected["videos"],
                         video_part,
                         max_bytes=remaining,
+                        max_total_seconds=video_time_budget,
                     )
                     await self._mux_video_mp4(video_part, audio_part, out_mp4, cwd=job_dir, env=env)
                     used_playurl = True
@@ -2943,7 +3447,12 @@ class BiliCollector:
                     durl_size = _checked_positive_number(durl[0].get("size"))
                     if durl_size and durl_size > max_video_bytes:
                         raise CollectorError("video_download_size")
-                    await self._download_cdn_stream(durl_urls, out_mp4, max_bytes=max_video_bytes)
+                    await self._download_cdn_stream(
+                        durl_urls,
+                        out_mp4,
+                        max_bytes=max_video_bytes,
+                        max_total_seconds=MEDIA_DASH_TOTAL_DOWNLOAD_SECONDS,
+                    )
                     used_playurl = True
 
             if not used_playurl:
@@ -2979,20 +3488,23 @@ class BiliCollector:
                     env=env,
                     wait_limit=90.0,
                 )
-                await asyncio.to_thread(self._unlink_sync, dl_path)
+                await self._shielded_unlink(dl_path)
                 if rc != 0 or not await asyncio.to_thread(self._is_nonempty_file_sync, out_mp4):
                     raise CollectorError("video_download_invalid_media")
-        finally:
-            await asyncio.to_thread(self._unlink_sync, video_part)
-            await asyncio.to_thread(self._unlink_sync, audio_part)
 
-        info = await asyncio.to_thread(out_mp4.lstat)
-        if not 0 < info.st_size <= max_video_bytes:
-            raise CollectorError("video_download_size")
-        probed = await self._probe_duration(out_mp4, cwd=job_dir, env=env)
-        if probed > max_seconds:
-            raise CollectorError("video_download_duration")
-        return out_mp4, probed
+            info = await asyncio.to_thread(out_mp4.lstat)
+            if not 0 < info.st_size <= max_video_bytes:
+                raise CollectorError("video_download_size")
+            probed = await self._probe_duration(out_mp4, cwd=job_dir, env=env)
+            if probed > max_seconds:
+                raise CollectorError("video_download_duration")
+            succeeded = True
+            return out_mp4, probed
+        finally:
+            await self._shielded_unlink(video_part)
+            await self._shielded_unlink(audio_part)
+            if not succeeded:
+                await self._shielded_unlink(out_mp4)
 
     async def _prepare_audio_keyframes(
         self,
@@ -3012,11 +3524,17 @@ class BiliCollector:
         out_mp3 = job_dir / "staged.mp3"
         raw_cap = min(max(max_audio_bytes * 4, 24 * 1024 * 1024), MEDIA_RAW_AUDIO_CAP_BYTES)
         dl_src: Path | None = None
+        succeeded = False
         try:
             dash = play_data.get("dash") if isinstance(play_data, dict) else None
             if isinstance(dash, dict):
-                best_audio = _select_dash_audio(dash, duration)
-                await self._download_cdn_stream(best_audio["urls"], audio_part, max_bytes=raw_cap)
+                audio_candidates = _rank_dash_audios(dash, duration)
+                await self._download_dash_candidates(
+                    audio_candidates,
+                    audio_part,
+                    max_bytes=raw_cap,
+                    max_total_seconds=MEDIA_AUDIO_TOTAL_DOWNLOAD_SECONDS,
+                )
                 dl_src = audio_part
             else:
                 dl_src = await self._ytdlp_fetch_media(
@@ -3029,17 +3547,19 @@ class BiliCollector:
                     env=env,
                 )
             await self._transcode_audio_mp3(dl_src, out_mp3, cwd=job_dir, env=env)
+            info = await asyncio.to_thread(out_mp3.lstat)
+            if not 0 < info.st_size <= max_audio_bytes:
+                raise CollectorError("video_download_size")
+            probed = await self._probe_duration(out_mp3, cwd=job_dir, env=env)
+            if probed > max_audio_seconds:
+                raise CollectorError("video_download_duration")
+            succeeded = True
         finally:
-            await asyncio.to_thread(self._unlink_sync, audio_part)
+            await self._shielded_unlink(audio_part)
             if dl_src is not None and dl_src != audio_part:
-                await asyncio.to_thread(self._unlink_sync, dl_src)
-
-        info = await asyncio.to_thread(out_mp3.lstat)
-        if not 0 < info.st_size <= max_audio_bytes:
-            raise CollectorError("video_download_size")
-        probed = await self._probe_duration(out_mp3, cwd=job_dir, env=env)
-        if probed > max_audio_seconds:
-            raise CollectorError("video_download_duration")
+                await self._shielded_unlink(dl_src)
+            if not succeeded:
+                await self._shielded_unlink(out_mp3)
 
         storyboard_b64: str | None = None
         storyboard_bytes: int | None = None
