@@ -982,6 +982,12 @@ async def test_daemon_hello_concurrent_nonblocking_ping_and_reconnect_backoff(
                 "bili.qr_generate",
                 "bili.qr_poll",
                 "bili.cookie_refresh",
+                "bili.danmaku_sample",
+                "bili.video_fetch",
+                "bili.media_chunk",
+                "bili.media_release",
+                "bili.upload_bfs",
+                "bili.dynamic_create",
                 "mc.slot",
             ]
             assert ping_latency_s is not None and ping_latency_s < 0.05
@@ -1024,13 +1030,13 @@ def test_packaging_hardening_invariants() -> None:
         "image: hakimi-node-agent:v2.1.0",
         "env_file: .env.node",
         "read_only: true",
-        "/tmp:size=64m,uid=10001,gid=10001,mode=700,noexec,nosuid,nodev",
+        "/tmp:size=384m,uid=10001,gid=10001,mode=700,noexec,nosuid,nodev",
         "- ALL",
         "no-new-privileges:true",
         "init: true",
-        "mem_limit: 256m",
-        "cpus: 0.5",
-        "pids_limit: 64",
+        "mem_limit: 768m",
+        "cpus: 1.5",
+        "pids_limit: 128",
         "restart: unless-stopped",
     ):
         assert expected in compose_text

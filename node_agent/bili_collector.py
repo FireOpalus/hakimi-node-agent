@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
+import hashlib
 import io
 import json
 import logging
@@ -16,9 +18,10 @@ import sys
 import time
 import uuid
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -28,7 +31,6 @@ from .bili_auth import (
     COOKIE_INFO_PATH,
     COOKIE_REFRESH_PATH,
     CORRESPOND_PREFIX,
-    PASSPORT_HEADERS,
     PASSPORT_ORIGIN,
     QR_GENERATE_PATH,
     QR_KEY_RE,
@@ -41,15 +43,44 @@ from .bili_auth import (
     is_valid_token_value,
     validate_qr_url,
 )
+from .bili_danmaku import (
+    DANMAKU_DEFAULT_MAX_ITEMS,
+    DANMAKU_MAX_ITEMS_CAP,
+    MAX_SEGMENT_BYTES,
+    parse_dm_seg_reply,
+    summarize_danmaku,
+)
 
 log = logging.getLogger("node_agent.bili")
 
 PUBLIC_API_ORIGIN = "https://api.bilibili.com"
 LIVE_API_ORIGIN = "https://api.live.bilibili.com"
+VC_API_ORIGIN = "https://api.vc.bilibili.com"
 PUBLIC_API_PATHS = frozenset({"/x/web-interface/view", "/x/polymer/web-dynamic/v1/feed/space"})
 LIVE_API_PATHS = frozenset({"/room/v1/Room/get_info"})
 
+CHROME_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/136.0.0.0 Safari/537.36"
+)
+BROWSER_BASE_HEADERS: dict[str, str] = {
+    "User-Agent": CHROME_USER_AGENT,
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Sec-Ch-Ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+}
+_ORIGIN_CONFIG: dict[str, tuple[str, str, str]] = {
+    "api": (PUBLIC_API_ORIGIN, "https://www.bilibili.com/", "https://www.bilibili.com"),
+    "live": (LIVE_API_ORIGIN, "https://live.bilibili.com/", "https://live.bilibili.com"),
+    "vc": (VC_API_ORIGIN, "https://message.bilibili.com/", "https://message.bilibili.com"),
+}
+
 SHORT_URL_RE = re.compile(r"^https://b23\.tv/[A-Za-z0-9]{1,32}$")
+MID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
+MEDIA_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
 REQUEST_GET_PATHS = frozenset(
     {
         "/x/frontend/finger/spi",
@@ -59,11 +90,47 @@ REQUEST_GET_PATHS = frozenset(
         "/x/web-interface/view",
         "/x/player/wbi/v2",
         "/x/v2/reply",
+        "/x/v2/reply/reply",
         "/x/web-interface/archive/relation",
         "/x/v3/fav/folder/created/list-all",
+        "/x/web-interface/wbi/search/type",
+        "/x/web-interface/popular",
+        "/x/web-interface/ranking/v2",
+        "/x/v2/history/toview",
+        "/x/v3/fav/resource/list",
+        "/x/web-interface/history/cursor",
+        "/x/web-interface/coin/today/exp",
+        "/x/relation",
+        "/x/msgfeed/reply",
+        "/x/msgfeed/at",
+        "/x/msgfeed/like",
     }
 )
-REQUEST_POST_PATHS = frozenset({"/x/web-interface/archive/like", "/x/v3/fav/resource/deal"})
+REQUEST_POST_PATHS = frozenset(
+    {
+        "/x/web-interface/archive/like",
+        "/x/v3/fav/resource/deal",
+        "/x/web-interface/coin/add",
+        "/x/relation/modify",
+    }
+)
+LIVE_REQUEST_GET_PATHS = frozenset({"/xlive/web-ucenter/user/following"})
+LIVE_REQUEST_POST_PATHS: frozenset[str] = frozenset()
+VC_REQUEST_GET_PATHS = frozenset({"/svr_sync/v1/svr_sync/fetch_session_msgs"})
+VC_REQUEST_POST_PATHS = frozenset({"/web_im/v1/web_im/send_msg"})
+
+_BULKY_LIST_SLICES: dict[str, tuple[str, int]] = {
+    "/x/web-interface/ranking/v2": ("list", 20),
+    "/x/polymer/web-dynamic/v1/feed/all": ("items", 12),
+    "/x/web-interface/popular": ("list", 15),
+    "/x/web-interface/wbi/search/type": ("result", 10),
+    "/x/v2/history/toview": ("list", 20),
+    "/x/v3/fav/resource/list": ("medias", 15),
+    "/x/web-interface/history/cursor": ("list", 15),
+}
+BULKY_REQUEST_MAX_BYTES = 2_097_152
+BULKY_SLICE_TARGET_BYTES = 150_000
+
 SUBTITLE_HOSTS = frozenset({"aisubtitle.hdslb.com", "i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"})
 COVER_URL_RE = re.compile(
     r"^https://(?:i[0-2]\.hdslb\.com|archive\.biliimg\.com)/bfs/[A-Za-z0-9_./-]+$"
@@ -73,13 +140,95 @@ VIDEOSHOT_PATH_RE = re.compile(
     r"^/(?:bfs|videoshot[a-z0-9_-]{0,32})/[A-Za-z0-9_./@-]+\.(?:jpe?g|png|webp)$",
     re.IGNORECASE,
 )
+DYNAMIC_PIC_HOST_RE = re.compile(
+    r"^(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*\.hdslb\.com|archive\.biliimg\.com)$"
+)
+DYNAMIC_PIC_PATH_RE = re.compile(r"^/bfs/[A-Za-z0-9_./@-]+$")
+BILIVIDEO_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.bilivideo\.(?:com|cn)$")
+AKAMAI_CDN_HOST_RE = re.compile(r"^upos-[a-z0-9-]+\.akamaized\.net$")
 BVID_RE = re.compile(r"^BV[1-9A-HJ-NP-Za-km-z]{10}$")
+
+WBI_MIXIN = (
+    46,
+    47,
+    18,
+    2,
+    53,
+    8,
+    23,
+    32,
+    15,
+    50,
+    10,
+    31,
+    58,
+    3,
+    45,
+    35,
+    27,
+    43,
+    5,
+    49,
+    33,
+    9,
+    42,
+    19,
+    29,
+    28,
+    14,
+    39,
+    12,
+    38,
+    41,
+    13,
+    37,
+    48,
+    7,
+    16,
+    24,
+    55,
+    40,
+    61,
+    26,
+    17,
+    0,
+    1,
+    60,
+    51,
+    30,
+    4,
+    22,
+    25,
+    54,
+    21,
+    56,
+    59,
+    6,
+    63,
+    57,
+    62,
+    11,
+    36,
+    20,
+    34,
+    44,
+    52,
+)
 
 PUBLIC_GET_MAX_BYTES = 1_048_576
 REQUEST_MAX_BYTES = 524_288
 COVER_MAX_DOWNLOAD_BYTES = 8_388_608
 COVER_MAX_PIXELS = 25_000_000
 COVER_MAX_JPEG_BYTES = 98_304
+UPLOAD_BFS_MAX_INPUT_BYTES = 1_500_000
+UPLOAD_BFS_MAX_JPEG_BYTES = 524_288
+UPLOAD_BFS_ALLOWED_MIMES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
+UPLOAD_BFS_PATH = "/x/dynamic/feed/draw/upload_bfs"
+DYNAMIC_CREATE_PATH = "/x/dynamic/feed/create/dyn"
+DYNAMIC_MAX_TEXT_LEN = 500
+DYNAMIC_MAX_PICS = 4
+DANMAKU_SEG_PATH = "/x/v2/dm/web/seg.so"
+PLAYURL_WBI_PATH = "/x/player/wbi/playurl"
 STORYBOARD_MAX_VIDEO_BYTES = 40 * 1024 * 1024
 STORYBOARD_MAX_JPEG_BYTES = 245_760
 STORYBOARD_CELL_W = 320
@@ -89,6 +238,22 @@ STORYBOARD_YTDLP_MAX_SECONDS = 15 * 60
 STORYBOARD_MAX_SECONDS_CAP = 24 * 60 * 60
 VIDEOSHOT_MAX_SHEETS = 1000
 MAX_PROCESS_OUTPUT_BYTES = 32_768
+MEDIA_CHUNK_SIZE = 524_288
+MEDIA_TTL_SECONDS = 180.0
+MEDIA_DEFAULT_MAX_VIDEO_SECONDS = 900
+MEDIA_DEFAULT_MAX_AUDIO_SECONDS = 1800
+MEDIA_MAX_AUDIO_SECONDS_CAP = 3600
+MEDIA_DEFAULT_MAX_VIDEO_BYTES = 40 * 1024 * 1024
+MEDIA_HARD_MAX_VIDEO_BYTES = 40 * 1024 * 1024
+MEDIA_DEFAULT_MAX_AUDIO_BYTES = 18 * 1024 * 1024
+MEDIA_HARD_MAX_AUDIO_BYTES = 20 * 1024 * 1024
+MEDIA_MUX_HEADROOM_BYTES = 1 * 1024 * 1024
+MEDIA_RAW_AUDIO_CAP_BYTES = 96 * 1024 * 1024
+CDN_MAX_REDIRECTS = 3
+CDN_MAX_CHUNKS = 256
+CDN_TRANSIENT_RETRIES = 2
+CDN_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504, 567})
+CDN_FAILOVER_STATUSES = frozenset({403, 404, 410, 416})
 
 _COOKIE_KEY_MAP = {
     "sessdata": "SESSDATA",
@@ -100,9 +265,48 @@ _COOKIE_KEY_MAP = {
 _COOKIE_ORDER = ("SESSDATA", "bili_jct", "buvid3", "buvid4")
 _ALLOWED_IMAGE_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "GIF"})
 _MINIMAL_HEADERS = {
-    "User-Agent": "HakimiSurf/0.4 text patrol",
+    **BROWSER_BASE_HEADERS,
     "Referer": "https://www.bilibili.com/",
 }
+
+
+def _api_headers(origin: str = "api", *, cookies: dict[str, str] | None = None) -> dict[str, str]:
+    _, referer, origin_hdr = _ORIGIN_CONFIG[origin]
+    headers = {
+        **BROWSER_BASE_HEADERS,
+        "Referer": referer,
+        "Origin": origin_hdr,
+    }
+    if cookies:
+        cookie_header = _build_cookie_header(cookies)
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+    return headers
+
+
+def _cdn_headers(*, referer: bool = True) -> dict[str, str]:
+    """Headers for CDN/subtitle/cover/videoshot/short-link GETs (NEVER Origin or Cookie)."""
+    headers = dict(BROWSER_BASE_HEADERS)
+    if referer:
+        headers["Referer"] = "https://www.bilibili.com/"
+    return headers
+
+
+@dataclass
+class _StagedMedia:
+    media_id: str
+    job_dir: Path
+    file_path: Path
+    mode: str
+    mime_type: str
+    duration: float
+    byte_size: int
+    sha256: str
+    total_chunks: int
+    chunk_size: int
+    created_at: float
+    expires_at: float
+    expiry_task: asyncio.Task[None] | None = None
 
 
 class CollectorError(Exception):
@@ -466,6 +670,394 @@ def _classify_ytdlp_error(text: str) -> str:
     return "video_download_unavailable"
 
 
+def _process_upload_image(raw: bytes) -> tuple[bytes, int, int]:
+    """Decode and re-encode an untrusted image to a metadata-free JPEG <= 512 KiB."""
+    if not raw:
+        raise CollectorError("image_decode_failed")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as source:
+                if (
+                    source.format not in _ALLOWED_IMAGE_FORMATS
+                    or source.width < 1
+                    or source.height < 1
+                    or source.width * source.height > COVER_MAX_PIXELS
+                ):
+                    raise CollectorError("image_format_or_size")
+                source.seek(0)
+                source.load()
+                rgb = ImageOps.exif_transpose(source).convert("RGB")
+    except CollectorError:
+        raise
+    except (
+        Image.DecompressionBombWarning,
+        Image.DecompressionBombError,
+        UnidentifiedImageError,
+        OSError,
+        ValueError,
+    ):
+        raise CollectorError("image_decode_failed") from None
+
+    rgb.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+    return _encode_jpeg_bounded(rgb, max_bytes=UPLOAD_BFS_MAX_JPEG_BYTES, initial_quality=85)
+
+
+def _validate_dynamic_pic_url(raw_url: Any, *, allow_http: bool = False) -> str:
+    """Validate that a dynamic image URL points strictly to *.hdslb.com or archive.biliimg.com."""
+    if (
+        not isinstance(raw_url, str)
+        or not raw_url
+        or len(raw_url) > 2048
+        or "\\" in raw_url
+        or any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw_url)
+    ):
+        raise CollectorError("bili_dynamic_pic_forbidden")
+    url = raw_url
+    if allow_http and url.startswith("http://"):
+        url = "https://" + url.removeprefix("http://")
+    elif url.startswith("//"):
+        url = "https:" + url
+    if not url.startswith("https://"):
+        raise CollectorError("bili_dynamic_pic_forbidden")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise CollectorError("bili_dynamic_pic_forbidden") from None
+    host = (parsed.hostname or "").lower()
+    lowered_path = parsed.path.lower()
+    segments = parsed.path.split("/")[1:] if parsed.path.startswith("/") else []
+    if (
+        parsed.scheme != "https"
+        or not DYNAMIC_PIC_HOST_RE.fullmatch(host)
+        or port not in {None, 443}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or not DYNAMIC_PIC_PATH_RE.fullmatch(parsed.path)
+        or not segments
+        or any(seg in {"", ".", ".."} for seg in segments)
+        or "%2e" in lowered_path
+        or "%2f" in lowered_path
+        or "%5c" in lowered_path
+        or "%00" in lowered_path
+    ):
+        raise CollectorError("bili_dynamic_pic_forbidden")
+    return url
+
+
+def _is_allowed_cdn_host(host: str) -> bool:
+    normalized = str(host or "").lower()
+    if not normalized:
+        return False
+    return bool(BILIVIDEO_HOST_RE.fullmatch(normalized) or AKAMAI_CDN_HOST_RE.fullmatch(normalized))
+
+
+def _validate_cdn_url(raw_url: Any) -> str:
+    """Validate strict HTTPS Bilibili video/audio CDN URLs (SSRF-safe)."""
+    if (
+        not isinstance(raw_url, str)
+        or not raw_url
+        or len(raw_url) > 4096
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_url)
+    ):
+        raise CollectorError("video_download_network_forbidden")
+    try:
+        parsed = urlsplit(raw_url)
+        port = parsed.port
+    except ValueError:
+        raise CollectorError("video_download_network_forbidden") from None
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or not _is_allowed_cdn_host(host)
+        or port not in {None, 443}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise CollectorError("video_download_network_forbidden")
+    return raw_url
+
+
+def _checked_positive_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value) if value > 0 else None
+
+
+def _valid_video_dimensions(width: Any, height: Any) -> bool:
+    w, h = _checked_positive_number(width), _checked_positive_number(height)
+    if not w or not h:
+        return False
+    return 180 <= min(w, h) <= 540 and max(w, h) <= 1280
+
+
+def _codec_rank(codec: Any) -> int:
+    name = str(codec or "").lower()
+    if name.startswith(("avc1", "h264")):
+        return 0
+    if name.startswith(("hvc1", "hev1", "hevc")):
+        return 1
+    if name.startswith(("av01", "av1")):
+        return 2
+    return 3
+
+
+def _estimate_stream_bytes(stream: dict[str, Any], duration: float) -> float:
+    bw = _checked_positive_number(stream.get("bandwidth"))
+    return (duration * bw / 8.0) if bw else float("inf")
+
+
+def _extract_allowed_cdn_urls(stream: dict[str, Any]) -> tuple[list[str], bool]:
+    raw_candidates: list[str] = []
+    for key in ("baseUrl", "base_url", "url"):
+        val = stream.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_candidates.append(val.strip())
+    for key in ("backupUrl", "backup_url"):
+        backups = stream.get(key)
+        if isinstance(backups, list):
+            for item in backups:
+                if isinstance(item, str) and item.strip():
+                    raw_candidates.append(item.strip())
+    deduped = list(dict.fromkeys(raw_candidates))
+    if not deduped:
+        return [], False
+    allowed: list[str] = []
+    for candidate in deduped:
+        try:
+            allowed.append(_validate_cdn_url(candidate))
+        except CollectorError:
+            continue
+    return allowed, True
+
+
+def _check_bili_risk_payload(value: Any, *, allow_anonymous_nav: bool = False) -> None:
+    if (
+        allow_anonymous_nav
+        and isinstance(value, dict)
+        and value.get("code") == -101
+        and isinstance(value.get("data"), dict)
+        and value["data"].get("isLogin") is False
+        and isinstance(value["data"].get("wbi_img"), dict)
+    ):
+        value = {**value, "code": 0}
+    pending = [value]
+    while pending:
+        obj = pending.pop()
+        if isinstance(obj, dict):
+            code = obj.get("code")
+            if code == -101:
+                raise CollectorError("video_download_cookie_expired", upstream_code=-101)
+            if code in (-352, -412) or obj.get("v_voucher"):
+                uc = code if isinstance(code, int) and not isinstance(code, bool) else None
+                raise CollectorError("video_download_risk", upstream_code=uc)
+            pending.extend(v for v in obj.values() if isinstance(v, (dict, list)))
+        elif isinstance(obj, list):
+            pending.extend(v for v in obj if isinstance(v, (dict, list)))
+
+
+def _extract_wbi_keys(data: dict[str, Any]) -> tuple[str, str]:
+    wbi_img = data.get("wbi_img") if isinstance(data, dict) else None
+    if not isinstance(wbi_img, dict):
+        raise CollectorError("video_download_unavailable")
+    keys: list[str] = []
+    for name in ("img_url", "sub_url"):
+        raw_url = str(wbi_img.get(name) or "")
+        part = urlsplit(raw_url)
+        key = part.path.rsplit("/", 1)[-1].split(".")[0]
+        if part.scheme != "https" or not re.fullmatch(r"[a-fA-F0-9]{32}", key):
+            raise CollectorError("video_download_unavailable")
+        keys.append(key)
+    return (keys[0], keys[1])
+
+
+def _wbi_sign(params: dict[str, Any], keys: tuple[str, str], now: float) -> dict[str, str]:
+    raw = "".join(keys)
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", raw):
+        raise CollectorError("video_download_unavailable")
+    mixin = "".join(raw[idx] for idx in WBI_MIXIN)[:32]
+    values = {**params, "wts": str(int(now))}
+    cleaned = {k: re.sub(r"[!'()*]", "", str(v)) for k, v in sorted(values.items())}
+    cleaned["w_rid"] = hashlib.md5(
+        (urlencode(cleaned, quote_via=quote) + mixin).encode("utf-8")
+    ).hexdigest()
+    return cleaned
+
+
+def _parse_content_range(header_value: str | None) -> tuple[int | None, int | None, int | None]:
+    if not header_value:
+        return None, None, None
+    cleaned = header_value.strip()
+    unsat = re.match(r"^bytes\s+\*/(\d+)$", cleaned, re.IGNORECASE)
+    if unsat:
+        total = int(unsat.group(1))
+        return None, None, total if total >= 0 else None
+    match = re.match(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", cleaned, re.IGNORECASE)
+    if not match:
+        return None, None, None
+    start = int(match.group(1))
+    end = int(match.group(2))
+    if end < start:
+        return None, None, None
+    total = None if match.group(3) == "*" else int(match.group(3))
+    if total is not None and total <= 0:
+        total = None
+    return start, end, total
+
+
+def _select_dash_audio(dash: dict[str, Any], duration: float) -> dict[str, Any]:
+    raw_audios = dash.get("audio") if isinstance(dash, dict) else None
+    audios: list[tuple[float, float, dict[str, Any]]] = []
+    had_raw_audio = False
+    if isinstance(raw_audios, list):
+        for stream in raw_audios:
+            if not isinstance(stream, dict):
+                continue
+            allowed_urls, had_raw = _extract_allowed_cdn_urls(stream)
+            if had_raw:
+                had_raw_audio = True
+            if not allowed_urls:
+                continue
+            est_bytes = _estimate_stream_bytes(stream, duration)
+            bw = _checked_positive_number(stream.get("bandwidth")) or 0.0
+            audios.append(
+                (
+                    est_bytes,
+                    bw,
+                    {
+                        "id": stream.get("id"),
+                        "codecs": str(stream.get("codecs") or ""),
+                        "bandwidth": bw,
+                        "est_bytes": est_bytes,
+                        "urls": allowed_urls,
+                    },
+                )
+            )
+    if not audios:
+        if had_raw_audio:
+            raise CollectorError("video_download_cdn_host_blocked")
+        raise CollectorError("video_download_no_audio_track")
+    return min(audios, key=lambda item: (item[0], item[1]))[2]
+
+
+def _select_dash_pair(
+    dash: dict[str, Any], duration: float, *, max_video_bytes: int
+) -> dict[str, Any]:
+    best_audio = _select_dash_audio(dash, duration)
+    audio_cost = best_audio["est_bytes"]
+
+    raw_videos = dash.get("video") if isinstance(dash, dict) else None
+    video_options: list[tuple[int, int, float, float, float, dict[str, Any]]] = []
+    had_valid_dim_with_urls = False
+    had_allowed_dim = False
+    had_oversized = False
+    if isinstance(raw_videos, list):
+        for stream in raw_videos:
+            if not isinstance(stream, dict):
+                continue
+            mime = str(stream.get("mimeType") or stream.get("mime_type") or "").lower()
+            if mime and "mp4" not in mime:
+                continue
+            width, height = stream.get("width"), stream.get("height")
+            if not _valid_video_dimensions(width, height):
+                continue
+            allowed_urls, had_raw = _extract_allowed_cdn_urls(stream)
+            if had_raw:
+                had_valid_dim_with_urls = True
+            if not allowed_urls:
+                continue
+            had_allowed_dim = True
+            v_cost = _estimate_stream_bytes(stream, duration)
+            total_cost = (
+                v_cost + audio_cost
+                if not (math.isinf(v_cost) or math.isinf(audio_cost))
+                else float("inf")
+            )
+            if not math.isinf(total_cost) and total_cost > max_video_bytes:
+                had_oversized = True
+                continue
+            short_side = min(float(width), float(height))
+            long_side = max(float(width), float(height))
+            res_tier = 0 if 360 <= short_side <= 480 else 1
+            codecs = str(stream.get("codecs") or "")
+            video_options.append(
+                (
+                    _codec_rank(codecs),
+                    res_tier,
+                    total_cost,
+                    short_side,
+                    long_side,
+                    {
+                        "id": stream.get("id"),
+                        "width": int(width),
+                        "height": int(height),
+                        "codecs": codecs,
+                        "bandwidth": _checked_positive_number(stream.get("bandwidth")) or 0.0,
+                        "est_bytes": v_cost,
+                        "urls": allowed_urls,
+                    },
+                )
+            )
+    if not video_options:
+        if had_oversized:
+            raise CollectorError("video_download_size")
+        if had_valid_dim_with_urls and not had_allowed_dim:
+            raise CollectorError("video_download_cdn_host_blocked")
+        raise CollectorError("video_download_format")
+
+    best_video = min(video_options, key=lambda item: item[:5])[5]
+    return {"video": best_video, "audio": best_audio}
+
+
+def _slice_bulky_envelope(path: str, obj: dict[str, Any]) -> dict[str, Any]:
+    """Slice bulky list endpoints so JSON responses stay well below 150 KiB."""
+    spec = _BULKY_LIST_SLICES.get(path)
+    if spec is None:
+        return obj
+    list_key, limit = spec
+    data = obj.get("data")
+    if not isinstance(data, dict):
+        return obj
+    items = data.get(list_key)
+    if not isinstance(items, list):
+        return obj
+    trimmed = list(items[:limit])
+    data_copy = {**data, list_key: trimmed}
+    sliced = {**obj, "data": data_copy}
+    while (
+        trimmed
+        and len(json.dumps({"envelope": sliced}, ensure_ascii=False).encode("utf-8"))
+        > BULKY_SLICE_TARGET_BYTES
+    ):
+        trimmed.pop()
+    return sliced
+
+
+def _hash_and_size_sync(path: Path) -> tuple[int, str]:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise CollectorError("video_download_invalid_media")
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(65_536):
+            hasher.update(chunk)
+            total += len(chunk)
+    return total, hasher.hexdigest()
+
+
+def _read_chunk_sync(path: Path, offset: int, size: int) -> bytes:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise CollectorError("media_not_found")
+    with path.open("rb") as handle:
+        handle.seek(offset)
+        return handle.read(size)
+
+
 class BiliCollector:
     """SSRF-proof domestic Bilibili collector + local media compressor."""
 
@@ -478,6 +1070,7 @@ class BiliCollector:
         yt_dlp_bin: str | None = None,
         ffprobe_bin: str = "ffprobe",
         ffmpeg_bin: str = "ffmpeg",
+        media_ttl_seconds: float = MEDIA_TTL_SECONDS,
     ) -> None:
         self.min_interval = max(0.0, float(min_interval))
         self.temp_dir = Path(temp_dir)
@@ -490,12 +1083,16 @@ class BiliCollector:
         self._yt_dlp_bin = yt_dlp_bin
         self._ffprobe_bin = ffprobe_bin
         self._ffmpeg_bin = ffmpeg_bin
+        self.media_ttl_seconds = max(0.05, float(media_ttl_seconds))
         self._pace_lock = asyncio.Lock()
         self._last_request = 0.0
         self._storyboard_lock = asyncio.Lock()
+        self._media_lock = asyncio.Lock()
         self._active_jobs: set[Path] = set()
+        self._staged_media: dict[str, _StagedMedia] = {}
 
     async def close(self) -> None:
+        await self.release_all_media()
         if self._owns_client:
             await self._http.aclose()
 
@@ -650,13 +1247,14 @@ class BiliCollector:
         if path not in allowed_paths:
             raise CollectorError("bili_endpoint_forbidden")
         query = _validate_scalar_dict(params.get("params"), err_code="invalid_params")
+        origin_key = "live" if live else "api"
         origin = LIVE_API_ORIGIN if live else PUBLIC_API_ORIGIN
         await self._pace()
         obj = await self._bounded_json(
             "GET",
             origin + path,
             params=query,
-            headers=dict(_MINIMAL_HEADERS),
+            headers=_api_headers(origin_key),
             max_bytes=PUBLIC_GET_MAX_BYTES,
         )
         return {"code": obj.get("code"), "data": obj.get("data")}
@@ -672,7 +1270,7 @@ class BiliCollector:
             async with self._http.stream(
                 "GET",
                 url,
-                headers={"User-Agent": _MINIMAL_HEADERS["User-Agent"]},
+                headers=_cdn_headers(referer=False),
                 follow_redirects=False,
             ) as response:
                 if response.status_code >= 400:
@@ -697,10 +1295,13 @@ class BiliCollector:
         method = params.get("method", "GET")
         path = params.get("path", "")
         raw_post = params.get("post")
+        raw_origin = params.get("origin")
+        origin = "api" if raw_origin is None else raw_origin
         if (
             not isinstance(subtitle, bool)
             or not isinstance(method, str)
             or not isinstance(path, str)
+            or not isinstance(origin, str)
         ):
             raise CollectorError("invalid_params")
         method = method.upper()
@@ -708,7 +1309,7 @@ class BiliCollector:
             raise CollectorError("bili_endpoint_forbidden")
 
         if subtitle:
-            if method != "GET" or raw_post is not None or len(path) > 2048:
+            if origin != "api" or method != "GET" or raw_post is not None or len(path) > 2048:
                 raise CollectorError("bili_subtitle_host_forbidden")
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
                 raise CollectorError("bili_subtitle_host_forbidden")
@@ -732,12 +1333,19 @@ class BiliCollector:
             target_url = path
             cookies: dict[str, str] = {}
         else:
-            allowed = REQUEST_POST_PATHS if method == "POST" else REQUEST_GET_PATHS
+            if origin not in _ORIGIN_CONFIG:
+                raise CollectorError("bili_endpoint_forbidden")
+            if origin == "api":
+                allowed = REQUEST_POST_PATHS if method == "POST" else REQUEST_GET_PATHS
+            elif origin == "live":
+                allowed = LIVE_REQUEST_POST_PATHS if method == "POST" else LIVE_REQUEST_GET_PATHS
+            else:
+                allowed = VC_REQUEST_POST_PATHS if method == "POST" else VC_REQUEST_GET_PATHS
             if path not in allowed:
                 raise CollectorError("bili_endpoint_forbidden")
             if method == "GET" and raw_post is not None:
                 raise CollectorError("bili_endpoint_forbidden")
-            target_url = PUBLIC_API_ORIGIN + path
+            target_url = _ORIGIN_CONFIG[origin][0] + path
             cookies = _normalize_cookies(params.get("cookies"))
 
         query = _validate_scalar_dict(params.get("params"), err_code="invalid_params")
@@ -747,11 +1355,46 @@ class BiliCollector:
             else None
         )
 
-        headers = dict(_MINIMAL_HEADERS)
+        # Endpoint-specific strict parameter enforcement (fail closed).
         if not subtitle:
-            cookie_header = _build_cookie_header(cookies)
-            if cookie_header:
-                headers["Cookie"] = cookie_header
+            if origin == "api" and method == "POST" and path == "/x/web-interface/coin/add":
+                if (
+                    post_data is None
+                    or post_data.get("multiply") not in {"1", "2"}
+                    or post_data.get("select_like") not in {"0", "1"}
+                ):
+                    raise CollectorError("invalid_params")
+            elif origin == "api" and method == "POST" and path == "/x/relation/modify":
+                if post_data is None or post_data.get("act") not in {"1", "2"}:
+                    raise CollectorError("bili_endpoint_forbidden")
+            elif (
+                origin == "vc"
+                and method == "GET"
+                and path == "/svr_sync/v1/svr_sync/fetch_session_msgs"
+            ):
+                if query.get("session_type") != "1" or not MID_RE.fullmatch(
+                    query.get("talker_id", "")
+                ):
+                    raise CollectorError("bili_endpoint_forbidden")
+            elif origin == "vc" and method == "POST" and path == "/web_im/v1/web_im/send_msg":
+                if (
+                    post_data is None
+                    or post_data.get("msg[receiver_type]") != "1"
+                    or post_data.get("msg[msg_type]") != "1"
+                    or not MID_RE.fullmatch(post_data.get("msg[receiver_id]", ""))
+                ):
+                    raise CollectorError("bili_endpoint_forbidden")
+
+        if subtitle:
+            headers = _cdn_headers(referer=True)
+        else:
+            headers = _api_headers(origin, cookies=cookies)
+
+        max_bytes = (
+            BULKY_REQUEST_MAX_BYTES
+            if (not subtitle and origin == "api" and method == "GET" and path in _BULKY_LIST_SLICES)
+            else REQUEST_MAX_BYTES
+        )
 
         await self._pace()
         obj = await self._bounded_json(
@@ -760,8 +1403,10 @@ class BiliCollector:
             params=query or None,
             data=post_data,
             headers=headers,
-            max_bytes=REQUEST_MAX_BYTES,
+            max_bytes=max_bytes,
         )
+        if not subtitle and origin == "api" and method == "GET" and path in _BULKY_LIST_SLICES:
+            obj = _slice_bulky_envelope(path, obj)
         return {"envelope": obj}
 
     async def cover_thumb(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -783,7 +1428,7 @@ class BiliCollector:
         raw = await self._bounded_bytes(
             "GET",
             url,
-            headers=dict(_MINIMAL_HEADERS),
+            headers=_cdn_headers(referer=True),
             max_bytes=COVER_MAX_DOWNLOAD_BYTES,
         )
         jpeg_bytes, width, height = await asyncio.to_thread(_process_cover_image, raw)
@@ -997,10 +1642,7 @@ class BiliCollector:
         cookies: dict[str, str],
         resolved_view_duration: list[float | None],
     ) -> dict[str, Any]:
-        api_headers = dict(_MINIMAL_HEADERS)
-        cookie_header = _build_cookie_header(cookies)
-        if cookie_header:
-            api_headers["Cookie"] = cookie_header
+        api_headers = _api_headers("api", cookies=cookies)
 
         resolved_cid = cid
         view_page_duration: float | None = None
@@ -1086,7 +1728,7 @@ class BiliCollector:
             sheet_blobs[sheet_idx] = await self._bounded_bytes(
                 "GET",
                 sheet_urls[sheet_idx],
-                headers=dict(_MINIMAL_HEADERS),
+                headers=_cdn_headers(referer=True),
                 max_bytes=COVER_MAX_DOWNLOAD_BYTES,
             )
 
@@ -1231,6 +1873,10 @@ class BiliCollector:
                         "0",
                         "--socket-timeout",
                         "15",
+                        "--user-agent",
+                        CHROME_USER_AGENT,
+                        "--referer",
+                        "https://www.bilibili.com/",
                         "--quiet",
                         "--no-warnings",
                         "-o",
@@ -1339,7 +1985,7 @@ class BiliCollector:
             obj = await self._bounded_json(
                 "GET",
                 PUBLIC_API_ORIGIN + "/x/frontend/finger/spi",
-                headers=dict(PASSPORT_HEADERS),
+                headers=_api_headers("api"),
                 max_bytes=65_536,
             )
         except CollectorError:
@@ -1362,7 +2008,7 @@ class BiliCollector:
         status_code, body, _ = await self._bounded_http_raw(
             "GET",
             PASSPORT_ORIGIN + QR_GENERATE_PATH,
-            headers=dict(PASSPORT_HEADERS),
+            headers=_api_headers("api"),
             max_bytes=65_536,
         )
         if status_code >= 400:
@@ -1399,7 +2045,7 @@ class BiliCollector:
             "GET",
             PASSPORT_ORIGIN + QR_POLL_PATH,
             params={"qrcode_key": qr_key},
-            headers=dict(PASSPORT_HEADERS),
+            headers=_api_headers("api"),
             max_bytes=65_536,
         )
         if status_code >= 400:
@@ -1469,8 +2115,7 @@ class BiliCollector:
         if not is_valid_token_value(old_refresh_token, max_len=256):
             raise CollectorError("bili_refresh_token_missing")
 
-        old_headers = dict(PASSPORT_HEADERS)
-        old_headers["Cookie"] = _build_cookie_header(cookies)
+        old_headers = _api_headers("api", cookies=cookies)
 
         # Step 1: Check whether Bilibili requests a cookie refresh
         await self._pace()
@@ -1588,8 +2233,7 @@ class BiliCollector:
             "buvid3": extracted.get("buvid3") or cookies.get("buvid3", ""),
             "buvid4": extracted.get("buvid4") or cookies.get("buvid4", ""),
         }
-        new_headers = dict(PASSPORT_HEADERS)
-        new_headers["Cookie"] = _build_cookie_header(new_cookies_canonical)
+        new_headers = _api_headers("api", cookies=new_cookies_canonical)
 
         # Step 4: Best-effort confirm refresh (invalidates old refresh_token on Bilibili side)
         confirmed = False
@@ -1623,3 +2267,1298 @@ class BiliCollector:
             },
             "refresh_token": new_refresh_token,
         }
+
+    # ------------------------------------------------------------------
+    # Pure-Python Protobuf Danmaku Sampler
+    # ------------------------------------------------------------------
+
+    async def _fetch_danmaku_segment(
+        self, cid: int, segment_index: int, headers: dict[str, str]
+    ) -> bytes:
+        await self._pace()
+        status_code, body, _ = await self._bounded_http_raw(
+            "GET",
+            PUBLIC_API_ORIGIN + DANMAKU_SEG_PATH,
+            params={"type": "1", "oid": str(cid), "segment_index": str(segment_index)},
+            headers=headers,
+            max_bytes=MAX_SEGMENT_BYTES,
+        )
+        if status_code == 401:
+            raise CollectorError("bili_cookie_expired", upstream_status=401)
+        if status_code in {412, 429}:
+            raise CollectorError("bili_account_risk", upstream_status=status_code)
+        if status_code == 304:
+            return b""
+        if status_code >= 400:
+            raise CollectorError("bili_http_status", upstream_status=status_code)
+        return body
+
+    async def danmaku_sample(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Fetch up to 2 danmaku protobuf segments and return < 8 KiB compact summary."""
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        cid = params.get("cid")
+        if isinstance(cid, bool) or not isinstance(cid, int) or not 1 <= cid <= 10**15:
+            raise CollectorError("invalid_params")
+        raw_duration = params.get("duration")
+        if raw_duration is None:
+            duration: float | None = None
+        elif (
+            isinstance(raw_duration, bool)
+            or not isinstance(raw_duration, (int, float))
+            or not math.isfinite(raw_duration)
+            or raw_duration <= 0
+        ):
+            raise CollectorError("invalid_params")
+        else:
+            duration = float(raw_duration)
+
+        raw_max_items = params.get("max_items", DANMAKU_DEFAULT_MAX_ITEMS)
+        max_items = DANMAKU_DEFAULT_MAX_ITEMS if raw_max_items is None else raw_max_items
+        if (
+            isinstance(max_items, bool)
+            or not isinstance(max_items, int)
+            or not 1 <= max_items <= DANMAKU_MAX_ITEMS_CAP
+        ):
+            raise CollectorError("invalid_params")
+
+        cookies = _normalize_cookies(params.get("cookies"))
+        headers = _api_headers("api", cookies=cookies)
+
+        raw_seg1 = await self._fetch_danmaku_segment(cid, 1, headers)
+        try:
+            all_elems = parse_dm_seg_reply(raw_seg1)
+        except ValueError:
+            raise CollectorError("danmaku_decode_failed") from None
+
+        want_seg2 = (duration is not None and duration > 360.0) or (
+            duration is None
+            and bool(all_elems)
+            and max(e.progress_ms for e in all_elems) >= 300_000
+        )
+        if want_seg2:
+            try:
+                raw_seg2 = await self._fetch_danmaku_segment(cid, 2, headers)
+                if raw_seg2:
+                    all_elems.extend(parse_dm_seg_reply(raw_seg2))
+            except CollectorError as exc:
+                if exc.code in {"bili_cookie_expired", "bili_account_risk"}:
+                    raise
+            except ValueError:
+                pass
+
+        return summarize_danmaku(all_elems, duration=duration, max_items=max_items)
+
+    # ------------------------------------------------------------------
+    # NAS Media Staging, Chunked Transfer & Cleanup
+    # ------------------------------------------------------------------
+
+    async def _delete_staged_entry(self, media_id: str) -> bool:
+        entry = self._staged_media.pop(media_id, None)
+        if entry is None:
+            return False
+        current = asyncio.current_task()
+        if entry.expiry_task is not None and entry.expiry_task is not current:
+            entry.expiry_task.cancel()
+        self._active_jobs.discard(entry.job_dir)
+        wipe = asyncio.create_task(asyncio.to_thread(self._rmtree_sync, entry.job_dir))
+        try:
+            await asyncio.shield(wipe)
+        except asyncio.CancelledError:
+            await wipe
+            raise
+        return True
+
+    async def _expire_media_after(self, media_id: str, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await self._delete_staged_entry(media_id)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            log.info("event=bili_media_expire_error media_id=%s", media_id[:8])
+
+    async def purge_expired_media(self) -> int:
+        now = time.monotonic()
+        expired = [mid for mid, item in list(self._staged_media.items()) if now >= item.expires_at]
+        removed = 0
+        for mid in expired:
+            if await self._delete_staged_entry(mid):
+                removed += 1
+        return removed
+
+    async def release_all_media(self) -> int:
+        ids = list(self._staged_media.keys())
+        removed = 0
+        for mid in ids:
+            if await self._delete_staged_entry(mid):
+                removed += 1
+        return removed
+
+    async def _download_cdn_single(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        max_bytes: int,
+    ) -> tuple[bool, int, int | None, str | None]:
+        """Stream one CDN URL with Range continuation, strict allowlist, ZERO cookies/Origin."""
+        current_url = _validate_cdn_url(url)
+        written = 0
+        total_expected: int | None = None
+        await asyncio.to_thread(self._unlink_sync, dest)
+
+        with dest.open("wb") as out:
+            for _chunk_idx in range(CDN_MAX_CHUNKS):
+                redirects = 0
+                while True:
+                    headers = {
+                        **_cdn_headers(referer=True),
+                        "Range": f"bytes={written}-",
+                    }
+                    try:
+                        async with self._http.stream(
+                            "GET",
+                            current_url,
+                            headers=headers,
+                            follow_redirects=False,
+                        ) as resp:
+                            status = resp.status_code
+                            if status in {301, 302, 303, 307, 308}:
+                                if redirects >= CDN_MAX_REDIRECTS:
+                                    return (
+                                        False,
+                                        written,
+                                        status,
+                                        "video_download_network_forbidden",
+                                    )
+                                loc = (resp.headers.get("location") or "").strip()
+                                if not loc:
+                                    return (
+                                        False,
+                                        written,
+                                        status,
+                                        "video_download_network_forbidden",
+                                    )
+                                next_url = urljoin(current_url, loc)
+                                current_url = _validate_cdn_url(next_url)
+                                redirects += 1
+                                continue
+                            if status == 416 and written > 0 and total_expected is None:
+                                _, _, unsat_total = _parse_content_range(
+                                    resp.headers.get("content-range")
+                                )
+                                if unsat_total is None or unsat_total == written:
+                                    return True, written, status, None
+                                return False, written, status, "video_download_unavailable"
+                            if status not in {200, 206}:
+                                return False, written, status, None
+
+                            if status == 200 and written > 0:
+                                out.seek(0)
+                                out.truncate(0)
+                                written = 0
+
+                            raw_cl = resp.headers.get("content-length")
+                            declared_cl: int | None = None
+                            if raw_cl and raw_cl.isdigit():
+                                declared_cl = int(raw_cl)
+                                if written + declared_cl > max_bytes:
+                                    raise CollectorError("video_download_size")
+
+                            cr_start: int | None = None
+                            cr_end: int | None = None
+                            if status == 206:
+                                cr_start, cr_end, parsed_total = _parse_content_range(
+                                    resp.headers.get("content-range")
+                                )
+                                if cr_start is not None and cr_start != written:
+                                    return False, written, status, "video_download_unavailable"
+                                if parsed_total is not None:
+                                    if parsed_total > max_bytes:
+                                        raise CollectorError("video_download_size")
+                                    total_expected = parsed_total
+
+                            chunk_bytes = 0
+                            async for piece in resp.aiter_bytes(chunk_size=65_536):
+                                if not piece:
+                                    continue
+                                written += len(piece)
+                                chunk_bytes += len(piece)
+                                if written > max_bytes:
+                                    raise CollectorError("video_download_size")
+                                out.write(piece)
+                            out.flush()
+
+                            if declared_cl is not None and chunk_bytes < declared_cl:
+                                return False, written, status, "video_download_unavailable"
+                            if (
+                                status == 206
+                                and cr_start is not None
+                                and cr_end is not None
+                                and chunk_bytes < (cr_end - cr_start + 1)
+                            ):
+                                return False, written, status, "video_download_unavailable"
+
+                            if status == 200:
+                                return written > 0, written, status, None
+                            if total_expected is not None and written >= total_expected:
+                                return written > 0, written, status, None
+                            if chunk_bytes == 0:
+                                if total_expected is None and written > 0:
+                                    return True, written, status, None
+                                return False, written, status, "video_download_unavailable"
+                            break
+                    except CollectorError:
+                        raise
+                    except httpx.TimeoutException:
+                        return False, written, None, "video_download_timeout"
+                    except httpx.HTTPError:
+                        return False, written, None, "video_download_unavailable"
+        return False, written, None, "video_download_unavailable"
+
+    async def _download_cdn_stream(
+        self,
+        urls: list[str],
+        dest: Path,
+        *,
+        max_bytes: int,
+    ) -> int:
+        if not urls:
+            raise CollectorError("video_download_cdn_host_blocked")
+        observed_statuses: list[int] = []
+        observed_errors: list[str] = []
+
+        for candidate in urls:
+            _validate_cdn_url(candidate)
+            for attempt in range(1 + CDN_TRANSIENT_RETRIES):
+                ok, written, status, err_code = await self._download_cdn_single(
+                    candidate, dest, max_bytes=max_bytes
+                )
+                if ok:
+                    return written
+                await asyncio.to_thread(self._unlink_sync, dest)
+                if status is not None:
+                    observed_statuses.append(status)
+                if err_code:
+                    observed_errors.append(err_code)
+                    if err_code == "video_download_network_forbidden":
+                        raise CollectorError("video_download_network_forbidden")
+                if status in CDN_FAILOVER_STATUSES:
+                    break
+                if status in CDN_TRANSIENT_STATUSES or err_code in {
+                    "video_download_timeout",
+                    "video_download_unavailable",
+                }:
+                    if attempt < CDN_TRANSIENT_RETRIES:
+                        await asyncio.sleep(0.25 * (attempt + 1))
+                        continue
+                break
+
+        if 567 in observed_statuses:
+            raise CollectorError("video_download_cdn_http_567", upstream_status=567)
+        if 403 in observed_statuses:
+            raise CollectorError("video_download_cdn_http_403", upstream_status=403)
+        if any(500 <= st < 600 for st in observed_statuses):
+            raise CollectorError("video_download_cdn_http_5xx")
+        if "video_download_timeout" in observed_errors:
+            raise CollectorError("video_download_timeout")
+        raise CollectorError("video_download_unavailable")
+
+    async def _mux_video_mp4(
+        self,
+        video_path: Path,
+        audio_path: Path,
+        out_path: Path,
+        *,
+        cwd: Path,
+        env: dict[str, str],
+    ) -> None:
+        rc, _, _ = await self._exec_bounded(
+            [
+                self._ffmpeg_bin,
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-threads",
+                "2",
+                "-max_streams",
+                "4",
+                "-i",
+                str(video_path),
+                "-i",
+                str(audio_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "-threads",
+                "2",
+                str(out_path),
+            ],
+            cwd=cwd,
+            env=env,
+            wait_limit=90.0,
+        )
+        if rc != 0 or not await asyncio.to_thread(self._is_nonempty_file_sync, out_path):
+            raise CollectorError("video_download_invalid_media")
+
+    async def _transcode_audio_mp3(
+        self,
+        in_path: Path,
+        out_path: Path,
+        *,
+        cwd: Path,
+        env: dict[str, str],
+    ) -> None:
+        rc, _, _ = await self._exec_bounded(
+            [
+                self._ffmpeg_bin,
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-threads",
+                "2",
+                "-i",
+                str(in_path),
+                "-vn",
+                "-sn",
+                "-dn",
+                "-map",
+                "0:a:0",
+                "-map_metadata",
+                "-1",
+                "-fflags",
+                "+bitexact",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "32k",
+                "-c:a",
+                "libmp3lame",
+                "-f",
+                "mp3",
+                str(out_path),
+            ],
+            cwd=cwd,
+            env=env,
+            wait_limit=120.0,
+        )
+        if rc != 0 or not await asyncio.to_thread(self._is_nonempty_file_sync, out_path):
+            raise CollectorError("video_download_invalid_media")
+
+    async def _wbi_api_json(
+        self,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        cookies: dict[str, str],
+        allow_anonymous_nav: bool = False,
+    ) -> dict[str, Any]:
+        headers = _api_headers("api", cookies=cookies)
+        await self._pace()
+        status_code, body, _ = await self._bounded_http_raw(
+            "GET",
+            PUBLIC_API_ORIGIN + path,
+            params=params,
+            headers=headers,
+            max_bytes=PUBLIC_GET_MAX_BYTES,
+        )
+        if status_code == 401:
+            raise CollectorError("video_download_cookie_expired", upstream_status=401)
+        if status_code in {412, 429}:
+            raise CollectorError("video_download_risk", upstream_status=status_code)
+        if status_code >= 400:
+            raise CollectorError("video_download_unavailable", upstream_status=status_code)
+        try:
+            obj = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            raise CollectorError("video_download_unavailable") from None
+        if not isinstance(obj, dict):
+            raise CollectorError("video_download_unavailable")
+        _check_bili_risk_payload(
+            obj,
+            allow_anonymous_nav=allow_anonymous_nav and not bool(cookies.get("SESSDATA")),
+        )
+        return obj
+
+    async def _fetch_playurl_metadata(
+        self,
+        *,
+        bvid: str,
+        page: int,
+        cid: int | None,
+        cookies: dict[str, str],
+    ) -> tuple[int, float, dict[str, Any]]:
+        nav_obj = await self._wbi_api_json(
+            "/x/web-interface/nav",
+            cookies=cookies,
+            allow_anonymous_nav=True,
+        )
+        if nav_obj.get("code") not in {0, -101}:
+            raise CollectorError("video_download_unavailable")
+        keys = _extract_wbi_keys(nav_obj.get("data") or {})
+
+        view_obj = await self._wbi_api_json(
+            "/x/web-interface/view",
+            params={"bvid": bvid},
+            cookies=cookies,
+        )
+        view_code = view_obj.get("code")
+        view_data = view_obj.get("data")
+        if view_code != 0 or not isinstance(view_data, dict):
+            if view_code in {-404, -403, 62002, 62004, 62012}:
+                raise CollectorError("video_download_restricted", upstream_code=view_code)
+            raise CollectorError("video_download_unavailable")
+        if view_data.get("bvid") and view_data.get("bvid") != bvid:
+            raise CollectorError("video_download_restricted")
+        rights = view_data.get("rights") if isinstance(view_data.get("rights"), dict) else {}
+        if (
+            view_data.get("is_upower_exclusive")
+            or view_data.get("is_live")
+            or rights.get("pay")
+            or rights.get("ugc_pay")
+        ):
+            raise CollectorError("video_download_restricted")
+
+        pages = view_data.get("pages")
+        resolved_cid: int | None = cid
+        duration: float | None = None
+        if isinstance(pages, list) and pages:
+            if page > len(pages):
+                raise CollectorError("video_download_part_not_found")
+            selected = pages[page - 1]
+            if not isinstance(selected, dict):
+                raise CollectorError("video_download_restricted")
+            if resolved_cid is None:
+                raw_cid = selected.get("cid")
+                if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
+                    resolved_cid = raw_cid
+            duration = _checked_positive_number(
+                selected.get("duration")
+            ) or _checked_positive_number(view_data.get("duration"))
+        else:
+            if page != 1:
+                raise CollectorError("video_download_part_not_found")
+            if resolved_cid is None:
+                raw_cid = view_data.get("cid")
+                if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
+                    resolved_cid = raw_cid
+            duration = _checked_positive_number(view_data.get("duration"))
+
+        if resolved_cid is None or duration is None:
+            raise CollectorError("video_download_restricted")
+
+        last_err: CollectorError | None = None
+        for qn in (32, 16):
+            signed = _wbi_sign(
+                {
+                    "bvid": bvid,
+                    "cid": resolved_cid,
+                    "qn": qn,
+                    "fnval": 16,
+                    "fnver": 0,
+                    "fourk": 0,
+                },
+                keys,
+                time.time(),
+            )
+            play_obj = await self._wbi_api_json(
+                PLAYURL_WBI_PATH,
+                params=signed,
+                cookies=cookies,
+            )
+            play_code = play_obj.get("code")
+            if play_code != 0:
+                if play_code in {-10403, -403, -404, 87007, 87008}:
+                    raise CollectorError("video_download_restricted", upstream_code=play_code)
+                last_err = CollectorError("video_download_unavailable")
+                continue
+            play_data = play_obj.get("data")
+            if not isinstance(play_data, dict):
+                last_err = CollectorError("video_download_unavailable")
+                continue
+            if play_data.get("is_preview") == 1:
+                raise CollectorError("video_download_restricted")
+            if isinstance(play_data.get("dash"), dict) or isinstance(play_data.get("durl"), list):
+                return resolved_cid, duration, play_data
+            last_err = CollectorError("video_download_format")
+
+        raise last_err or CollectorError("video_download_unavailable")
+
+    async def _ytdlp_fetch_media(
+        self,
+        *,
+        bvid: str,
+        page: int,
+        audio_only: bool,
+        max_bytes: int,
+        cookies: dict[str, str],
+        job_dir: Path,
+        env: dict[str, str],
+    ) -> Path:
+        cookie_path = job_dir / "cookies.txt"
+        out_prefix = "audio_dl" if audio_only else "video_dl"
+        fmt = (
+            "worstaudio[ext=m4a]/worstaudio"
+            if audio_only
+            else "worstvideo[ext=mp4][height<=480]+worstaudio[ext=m4a]/worst[ext=mp4][height<=480]"
+        )
+        cmd = [
+            *self._resolve_yt_dlp_cmd(),
+            "--no-playlist",
+            "--max-filesize",
+            str(max_bytes),
+            "--format",
+            fmt,
+            "--no-part",
+            "--no-mtime",
+            "--no-write-info-json",
+            "--no-write-thumbnail",
+            "--no-write-subs",
+            "--no-write-auto-subs",
+            "--no-cache-dir",
+            "--retries",
+            "0",
+            "--fragment-retries",
+            "0",
+            "--extractor-retries",
+            "0",
+            "--socket-timeout",
+            "15",
+            "--user-agent",
+            CHROME_USER_AGENT,
+            "--referer",
+            "https://www.bilibili.com/",
+            "--quiet",
+            "--no-warnings",
+            "-o",
+            str(job_dir / f"{out_prefix}.%(ext)s"),
+        ]
+        if not audio_only:
+            cmd.extend(["--merge-output-format", "mp4"])
+        try:
+            if cookies:
+                cookie_text = _netscape_cookie_text(cookies)
+                await asyncio.to_thread(self._write_private_file_sync, cookie_path, cookie_text)
+                cmd.extend(["--cookies", str(cookie_path)])
+            video_url = (
+                f"https://www.bilibili.com/video/{bvid}?p={page}"
+                if page > 1
+                else f"https://www.bilibili.com/video/{bvid}"
+            )
+            cmd.append(video_url)
+            await self._pace()
+            rc, stdout, stderr = await self._exec_bounded(
+                cmd, cwd=job_dir, env=env, wait_limit=120.0
+            )
+            if rc != 0:
+                combined = (stderr + b"\n" + stdout).decode("utf-8", errors="ignore")
+                raise CollectorError(_classify_ytdlp_error(combined))
+        finally:
+            wipe_cookie = asyncio.create_task(asyncio.to_thread(self._unlink_sync, cookie_path))
+            try:
+                await asyncio.shield(wipe_cookie)
+            except asyncio.CancelledError:
+                await wipe_cookie
+                raise
+
+        def _find_output() -> Path:
+            for item in job_dir.iterdir():
+                if item.name.startswith(f"{out_prefix}.") and item.name != "cookies.txt":
+                    info = item.lstat()
+                    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                        raise CollectorError("video_download_invalid_media")
+                    if not 0 < info.st_size <= max_bytes:
+                        raise CollectorError("video_download_size")
+                    return item
+            raise CollectorError("video_download_unavailable")
+
+        return await asyncio.to_thread(_find_output)
+
+    async def _prepare_video_mp4(
+        self,
+        *,
+        bvid: str,
+        page: int,
+        duration: float,
+        play_data: dict[str, Any] | None,
+        max_seconds: int,
+        max_video_bytes: int,
+        cookies: dict[str, str],
+        job_dir: Path,
+        env: dict[str, str],
+    ) -> tuple[Path, float]:
+        video_part = job_dir / "video.m4s"
+        audio_part = job_dir / "audio.m4s"
+        out_mp4 = job_dir / "staged.mp4"
+        try:
+            used_playurl = False
+            if isinstance(play_data, dict):
+                dash = play_data.get("dash")
+                durl = play_data.get("durl")
+                if isinstance(dash, dict):
+                    selected = _select_dash_pair(dash, duration, max_video_bytes=max_video_bytes)
+                    headroom = (
+                        MEDIA_MUX_HEADROOM_BYTES
+                        if max_video_bytes > MEDIA_MUX_HEADROOM_BYTES * 2
+                        else 0
+                    )
+                    budget = max_video_bytes - headroom
+                    audio_bytes = await self._download_cdn_stream(
+                        selected["audio"]["urls"],
+                        audio_part,
+                        max_bytes=budget,
+                    )
+                    remaining = budget - audio_bytes
+                    if remaining <= 0:
+                        raise CollectorError("video_download_size")
+                    await self._download_cdn_stream(
+                        selected["video"]["urls"],
+                        video_part,
+                        max_bytes=remaining,
+                    )
+                    await self._mux_video_mp4(video_part, audio_part, out_mp4, cwd=job_dir, env=env)
+                    used_playurl = True
+                elif isinstance(durl, list) and len(durl) == 1 and isinstance(durl[0], dict):
+                    durl_urls, had_raw = _extract_allowed_cdn_urls(durl[0])
+                    if not durl_urls:
+                        raise CollectorError(
+                            "video_download_cdn_host_blocked"
+                            if had_raw
+                            else "video_download_format"
+                        )
+                    durl_size = _checked_positive_number(durl[0].get("size"))
+                    if durl_size and durl_size > max_video_bytes:
+                        raise CollectorError("video_download_size")
+                    await self._download_cdn_stream(durl_urls, out_mp4, max_bytes=max_video_bytes)
+                    used_playurl = True
+
+            if not used_playurl:
+                dl_path = await self._ytdlp_fetch_media(
+                    bvid=bvid,
+                    page=page,
+                    audio_only=False,
+                    max_bytes=max_video_bytes,
+                    cookies=cookies,
+                    job_dir=job_dir,
+                    env=env,
+                )
+                rc, _, _ = await self._exec_bounded(
+                    [
+                        self._ffmpeg_bin,
+                        "-v",
+                        "error",
+                        "-nostdin",
+                        "-y",
+                        "-protocol_whitelist",
+                        "file",
+                        "-threads",
+                        "2",
+                        "-i",
+                        str(dl_path),
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        str(out_mp4),
+                    ],
+                    cwd=job_dir,
+                    env=env,
+                    wait_limit=90.0,
+                )
+                await asyncio.to_thread(self._unlink_sync, dl_path)
+                if rc != 0 or not await asyncio.to_thread(self._is_nonempty_file_sync, out_mp4):
+                    raise CollectorError("video_download_invalid_media")
+        finally:
+            await asyncio.to_thread(self._unlink_sync, video_part)
+            await asyncio.to_thread(self._unlink_sync, audio_part)
+
+        info = await asyncio.to_thread(out_mp4.lstat)
+        if not 0 < info.st_size <= max_video_bytes:
+            raise CollectorError("video_download_size")
+        probed = await self._probe_duration(out_mp4, cwd=job_dir, env=env)
+        if probed > max_seconds:
+            raise CollectorError("video_download_duration")
+        return out_mp4, probed
+
+    async def _prepare_audio_keyframes(
+        self,
+        *,
+        bvid: str,
+        page: int,
+        cid: int | None,
+        duration: float,
+        play_data: dict[str, Any] | None,
+        max_audio_seconds: int,
+        max_audio_bytes: int,
+        cookies: dict[str, str],
+        job_dir: Path,
+        env: dict[str, str],
+    ) -> tuple[Path, float, str | None, int | None]:
+        audio_part = job_dir / "audio_src.m4s"
+        out_mp3 = job_dir / "staged.mp3"
+        raw_cap = min(max(max_audio_bytes * 4, 24 * 1024 * 1024), MEDIA_RAW_AUDIO_CAP_BYTES)
+        dl_src: Path | None = None
+        try:
+            dash = play_data.get("dash") if isinstance(play_data, dict) else None
+            if isinstance(dash, dict):
+                best_audio = _select_dash_audio(dash, duration)
+                await self._download_cdn_stream(best_audio["urls"], audio_part, max_bytes=raw_cap)
+                dl_src = audio_part
+            else:
+                dl_src = await self._ytdlp_fetch_media(
+                    bvid=bvid,
+                    page=page,
+                    audio_only=True,
+                    max_bytes=raw_cap,
+                    cookies=cookies,
+                    job_dir=job_dir,
+                    env=env,
+                )
+            await self._transcode_audio_mp3(dl_src, out_mp3, cwd=job_dir, env=env)
+        finally:
+            await asyncio.to_thread(self._unlink_sync, audio_part)
+            if dl_src is not None and dl_src != audio_part:
+                await asyncio.to_thread(self._unlink_sync, dl_src)
+
+        info = await asyncio.to_thread(out_mp3.lstat)
+        if not 0 < info.st_size <= max_audio_bytes:
+            raise CollectorError("video_download_size")
+        probed = await self._probe_duration(out_mp3, cwd=job_dir, env=env)
+        if probed > max_audio_seconds:
+            raise CollectorError("video_download_duration")
+
+        storyboard_b64: str | None = None
+        storyboard_bytes: int | None = None
+        try:
+            sb = await self._video_storyboard_via_videoshot(
+                bvid=bvid,
+                page=page,
+                cid=cid,
+                hint_duration=probed,
+                cookies=cookies,
+                resolved_view_duration=[probed],
+            )
+            storyboard_b64 = sb["data_b64"]
+            storyboard_bytes = sb["bytes"]
+        except CollectorError as exc:
+            if exc.code in {"bili_cookie_expired", "bili_account_risk"}:
+                raise
+            log.info(
+                "event=bili_audio_keyframes_videoshot_skipped bvid=%s reason=%s",
+                bvid,
+                _format_videoshot_reason(exc),
+            )
+        return out_mp3, probed, storyboard_b64, storyboard_bytes
+
+    async def video_fetch(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Fetch bounded video MP4 or audio+keyframes on NAS and stage for chunked transfer."""
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        bvid = params.get("bvid", "")
+        if not isinstance(bvid, str) or not BVID_RE.fullmatch(bvid):
+            raise CollectorError("invalid_bvid")
+
+        raw_page = params.get("page", 1)
+        page = 1 if raw_page is None else raw_page
+        if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= 999:
+            raise CollectorError("invalid_params")
+
+        raw_cid = params.get("cid")
+        if raw_cid is None:
+            cid: int | None = None
+        elif isinstance(raw_cid, bool) or not isinstance(raw_cid, int) or raw_cid <= 0:
+            raise CollectorError("invalid_params")
+        else:
+            cid = raw_cid
+
+        mode = params.get("mode", "auto")
+        if not isinstance(mode, str) or mode not in {"auto", "video_mp4", "audio_keyframes"}:
+            raise CollectorError("invalid_params")
+
+        raw_max_sec = params.get("max_seconds", MEDIA_DEFAULT_MAX_VIDEO_SECONDS)
+        max_seconds = MEDIA_DEFAULT_MAX_VIDEO_SECONDS if raw_max_sec is None else raw_max_sec
+        if (
+            isinstance(max_seconds, bool)
+            or not isinstance(max_seconds, int)
+            or not 30 <= max_seconds <= MEDIA_DEFAULT_MAX_VIDEO_SECONDS
+        ):
+            raise CollectorError("invalid_params")
+
+        raw_max_audio_sec = params.get("max_audio_seconds", MEDIA_DEFAULT_MAX_AUDIO_SECONDS)
+        max_audio_seconds = (
+            MEDIA_DEFAULT_MAX_AUDIO_SECONDS if raw_max_audio_sec is None else raw_max_audio_sec
+        )
+        if (
+            isinstance(max_audio_seconds, bool)
+            or not isinstance(max_audio_seconds, int)
+            or not 60 <= max_audio_seconds <= MEDIA_MAX_AUDIO_SECONDS_CAP
+        ):
+            raise CollectorError("invalid_params")
+
+        raw_max_vbytes = params.get("max_video_bytes", MEDIA_DEFAULT_MAX_VIDEO_BYTES)
+        max_video_bytes = (
+            MEDIA_DEFAULT_MAX_VIDEO_BYTES if raw_max_vbytes is None else raw_max_vbytes
+        )
+        if (
+            isinstance(max_video_bytes, bool)
+            or not isinstance(max_video_bytes, int)
+            or not 1024 <= max_video_bytes <= MEDIA_HARD_MAX_VIDEO_BYTES
+        ):
+            raise CollectorError("invalid_params")
+
+        raw_max_abytes = params.get("max_audio_bytes", MEDIA_DEFAULT_MAX_AUDIO_BYTES)
+        max_audio_bytes = (
+            MEDIA_DEFAULT_MAX_AUDIO_BYTES if raw_max_abytes is None else raw_max_abytes
+        )
+        if (
+            isinstance(max_audio_bytes, bool)
+            or not isinstance(max_audio_bytes, int)
+            or not 1024 <= max_audio_bytes <= MEDIA_HARD_MAX_AUDIO_BYTES
+        ):
+            raise CollectorError("invalid_params")
+
+        cookies = _normalize_cookies(params.get("cookies"))
+
+        async with self._media_lock:
+            await self.purge_expired_media()
+            if self._staged_media:
+                raise CollectorError("media_slot_busy")
+            await self.cleanup_stale()
+            job_dir = await asyncio.to_thread(self._create_job_dir_sync)
+            self._active_jobs.add(job_dir)
+            env = self._subprocess_env(job_dir)
+            staged = False
+            try:
+                resolved_cid = cid
+                play_data: dict[str, Any] | None = None
+                try:
+                    resolved_cid, duration, play_data = await self._fetch_playurl_metadata(
+                        bvid=bvid, page=page, cid=cid, cookies=cookies
+                    )
+                except CollectorError as exc:
+                    if exc.code in {
+                        "video_download_cookie_expired",
+                        "video_download_risk",
+                        "video_download_restricted",
+                        "video_download_part_not_found",
+                    }:
+                        raise
+                    # Fall back to yt-dlp when playurl API itself cannot supply streams.
+                    duration = float(max_seconds if mode == "video_mp4" else max_audio_seconds)
+
+                if mode == "video_mp4":
+                    if duration > max_seconds:
+                        raise CollectorError("video_download_duration")
+                    target_lane = "video_mp4"
+                elif mode == "audio_keyframes":
+                    if duration > max_audio_seconds:
+                        raise CollectorError("video_download_duration")
+                    target_lane = "audio_keyframes"
+                else:
+                    if duration <= max_seconds:
+                        target_lane = "video_mp4"
+                    elif duration <= max_audio_seconds:
+                        target_lane = "audio_keyframes"
+                    else:
+                        raise CollectorError("video_download_duration")
+
+                storyboard_b64: str | None = None
+                storyboard_bytes: int | None = None
+                if target_lane == "video_mp4":
+                    try:
+                        media_path, final_duration = await self._prepare_video_mp4(
+                            bvid=bvid,
+                            page=page,
+                            duration=duration,
+                            play_data=play_data,
+                            max_seconds=max_seconds,
+                            max_video_bytes=max_video_bytes,
+                            cookies=cookies,
+                            job_dir=job_dir,
+                            env=env,
+                        )
+                        result_mode = "video_mp4"
+                        mime_type = "video/mp4"
+                    except CollectorError as exc:
+                        if (
+                            mode == "auto"
+                            and exc.code == "video_download_size"
+                            and duration <= max_audio_seconds
+                        ):
+                            (
+                                media_path,
+                                final_duration,
+                                storyboard_b64,
+                                storyboard_bytes,
+                            ) = await self._prepare_audio_keyframes(
+                                bvid=bvid,
+                                page=page,
+                                cid=resolved_cid,
+                                duration=duration,
+                                play_data=play_data,
+                                max_audio_seconds=max_audio_seconds,
+                                max_audio_bytes=max_audio_bytes,
+                                cookies=cookies,
+                                job_dir=job_dir,
+                                env=env,
+                            )
+                            result_mode = "audio_keyframes"
+                            mime_type = "audio/mp3"
+                        else:
+                            raise
+                else:
+                    (
+                        media_path,
+                        final_duration,
+                        storyboard_b64,
+                        storyboard_bytes,
+                    ) = await self._prepare_audio_keyframes(
+                        bvid=bvid,
+                        page=page,
+                        cid=resolved_cid,
+                        duration=duration,
+                        play_data=play_data,
+                        max_audio_seconds=max_audio_seconds,
+                        max_audio_bytes=max_audio_bytes,
+                        cookies=cookies,
+                        job_dir=job_dir,
+                        env=env,
+                    )
+                    result_mode = "audio_keyframes"
+                    mime_type = "audio/mp3"
+
+                byte_size, sha256 = await asyncio.to_thread(_hash_and_size_sync, media_path)
+                total_chunks = max(1, math.ceil(byte_size / MEDIA_CHUNK_SIZE))
+                media_id = uuid.uuid4().hex
+                now = time.monotonic()
+                entry = _StagedMedia(
+                    media_id=media_id,
+                    job_dir=job_dir,
+                    file_path=media_path,
+                    mode=result_mode,
+                    mime_type=mime_type,
+                    duration=round(final_duration, 3),
+                    byte_size=byte_size,
+                    sha256=sha256,
+                    total_chunks=total_chunks,
+                    chunk_size=MEDIA_CHUNK_SIZE,
+                    created_at=now,
+                    expires_at=now + self.media_ttl_seconds,
+                )
+                entry.expiry_task = asyncio.create_task(
+                    self._expire_media_after(media_id, self.media_ttl_seconds)
+                )
+                self._staged_media[media_id] = entry
+                staged = True
+
+                result: dict[str, Any] = {
+                    "media_id": media_id,
+                    "mode": result_mode,
+                    "duration": entry.duration,
+                    "byte_size": byte_size,
+                    "sha256": sha256,
+                    "mime_type": mime_type,
+                    "total_chunks": total_chunks,
+                    "chunk_size": MEDIA_CHUNK_SIZE,
+                }
+                if storyboard_b64 is not None and storyboard_bytes is not None:
+                    result["storyboard_b64"] = storyboard_b64
+                    result["storyboard_bytes"] = storyboard_bytes
+                return result
+            finally:
+                if not staged:
+                    self._active_jobs.discard(job_dir)
+                    wipe = asyncio.create_task(asyncio.to_thread(self._rmtree_sync, job_dir))
+                    try:
+                        await asyncio.shield(wipe)
+                    except asyncio.CancelledError:
+                        await wipe
+                        raise
+
+    async def media_chunk(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Read one 512 KiB base64 chunk from staged NAS media."""
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        media_id = params.get("media_id")
+        seq = params.get("seq")
+        if (
+            not isinstance(media_id, str)
+            or not MEDIA_ID_RE.fullmatch(media_id)
+            or isinstance(seq, bool)
+            or not isinstance(seq, int)
+            or seq < 0
+        ):
+            raise CollectorError("invalid_params")
+
+        await self.purge_expired_media()
+        entry = self._staged_media.get(media_id)
+        if entry is None:
+            raise CollectorError("media_not_found")
+        if seq >= entry.total_chunks:
+            raise CollectorError("media_chunk_out_of_range")
+
+        raw = await asyncio.to_thread(
+            _read_chunk_sync, entry.file_path, seq * entry.chunk_size, entry.chunk_size
+        )
+        return {
+            "media_id": media_id,
+            "seq": seq,
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+            "bytes": len(raw),
+            "eof": seq == entry.total_chunks - 1,
+        }
+
+    async def media_release(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Delete staged NAS media temp files and release the single media slot."""
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        media_id = params.get("media_id")
+        if not isinstance(media_id, str) or not MEDIA_ID_RE.fullmatch(media_id):
+            raise CollectorError("invalid_params")
+        released = await self._delete_staged_entry(media_id)
+        return {"media_id": media_id, "released": released}
+
+    # ------------------------------------------------------------------
+    # Kernel-Only Dynamic Publish Actions (upload_bfs & dynamic_create)
+    # ------------------------------------------------------------------
+
+    async def upload_bfs(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Sanitize an image via Pillow to JPEG <= 512 KiB and upload to Bilibili BFS."""
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        image_b64 = params.get("image_b64")
+        mime_type = params.get("mime_type", "image/jpeg")
+        if (
+            not isinstance(image_b64, str)
+            or not image_b64
+            or len(image_b64) > 4 * ((UPLOAD_BFS_MAX_INPUT_BYTES + 2) // 3)
+            or not isinstance(mime_type, str)
+            or mime_type.lower() not in UPLOAD_BFS_ALLOWED_MIMES
+        ):
+            raise CollectorError("invalid_params")
+        cookies = _normalize_cookies(params.get("cookies"))
+        csrf = cookies.get("bili_jct", "")
+        if not cookies.get("SESSDATA") or not csrf:
+            raise CollectorError("bili_credentials_invalid")
+
+        try:
+            raw_bytes = base64.b64decode(image_b64, validate=True)
+        except (ValueError, binascii.Error):
+            raise CollectorError("image_decode_failed") from None
+        if not 1 <= len(raw_bytes) <= UPLOAD_BFS_MAX_INPUT_BYTES:
+            raise CollectorError("image_format_or_size")
+
+        jpeg_bytes, width, height = await asyncio.to_thread(_process_upload_image, raw_bytes)
+        headers = _api_headers("api", cookies=cookies)
+
+        await self._pace()
+        try:
+            async with self._http.stream(
+                "POST",
+                PUBLIC_API_ORIGIN + UPLOAD_BFS_PATH,
+                data={"category": "daily", "csrf": csrf},
+                files={"file_up": ("image.jpg", jpeg_bytes, "image/jpeg")},
+                headers=headers,
+                follow_redirects=False,
+            ) as response:
+                if 300 <= response.status_code < 400:
+                    raise CollectorError(
+                        "bili_redirect_forbidden", upstream_status=response.status_code
+                    )
+                if response.status_code == 401:
+                    raise CollectorError("bili_cookie_expired", upstream_status=401)
+                if response.status_code in {412, 429}:
+                    raise CollectorError("bili_account_risk", upstream_status=response.status_code)
+                if response.status_code >= 400:
+                    raise CollectorError("bili_http_status", upstream_status=response.status_code)
+                buf = bytearray()
+                async for chunk in response.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > 65_536:
+                        raise CollectorError("upstream_body_too_large")
+                body = bytes(buf)
+        except CollectorError:
+            raise
+        except httpx.HTTPError:
+            raise CollectorError("bili_upstream_unavailable") from None
+
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CollectorError("upstream_invalid_shape") from None
+        if not isinstance(obj, dict):
+            raise CollectorError("upstream_invalid_shape")
+        code = obj.get("code")
+        if code == -101:
+            raise CollectorError("bili_cookie_expired", upstream_code=-101)
+        if code in {-352, -412} or obj.get("v_voucher"):
+            raise CollectorError(
+                "bili_account_risk", upstream_code=code if isinstance(code, int) else None
+            )
+        data = obj.get("data")
+        if code != 0 or not isinstance(data, dict):
+            raise CollectorError(
+                "bili_upload_bfs_failed",
+                upstream_code=code
+                if isinstance(code, int) and not isinstance(code, bool)
+                else None,
+            )
+
+        image_url = _validate_dynamic_pic_url(data.get("image_url"), allow_http=True)
+        raw_w = data.get("image_width")
+        raw_h = data.get("image_height")
+        out_w = (
+            raw_w if isinstance(raw_w, int) and not isinstance(raw_w, bool) and raw_w > 0 else width
+        )
+        out_h = (
+            raw_h
+            if isinstance(raw_h, int) and not isinstance(raw_h, bool) and raw_h > 0
+            else height
+        )
+        return {
+            "image_url": image_url,
+            "image_width": out_w,
+            "image_height": out_h,
+        }
+
+    async def dynamic_create(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Publish an Owner-approved Bilibili dynamic (text + up to 4 BFS pics)."""
+        if not isinstance(params, dict):
+            raise CollectorError("invalid_params")
+        raw_text = params.get("text")
+        if not isinstance(raw_text, str):
+            raise CollectorError("invalid_params")
+        text = raw_text.strip()
+        if (
+            not text
+            or len(text) > DYNAMIC_MAX_TEXT_LEN
+            or any(ord(ch) < 32 and ch not in "\n\t" for ch in text)
+        ):
+            raise CollectorError("invalid_params")
+
+        raw_pics = params.get("pics")
+        if raw_pics is None:
+            raw_pics = []
+        if not isinstance(raw_pics, list) or len(raw_pics) > DYNAMIC_MAX_PICS:
+            raise CollectorError("invalid_params")
+
+        normalized_pics: list[dict[str, Any]] = []
+        for item in raw_pics:
+            if not isinstance(item, dict):
+                raise CollectorError("invalid_params")
+            raw_src = item.get("img_src") if "img_src" in item else item.get("image_url")
+            pic_url = _validate_dynamic_pic_url(raw_src, allow_http=False)
+            raw_w = item.get("img_width") if "img_width" in item else item.get("image_width")
+            raw_h = item.get("img_height") if "img_height" in item else item.get("image_height")
+            if (
+                isinstance(raw_w, bool)
+                or not isinstance(raw_w, int)
+                or not 1 <= raw_w <= 10_000
+                or isinstance(raw_h, bool)
+                or not isinstance(raw_h, int)
+                or not 1 <= raw_h <= 10_000
+            ):
+                raise CollectorError("invalid_params")
+            raw_size = item.get("img_size", 0)
+            if (
+                isinstance(raw_size, bool)
+                or not isinstance(raw_size, (int, float))
+                or not math.isfinite(raw_size)
+                or raw_size < 0
+            ):
+                raise CollectorError("invalid_params")
+            normalized_pics.append(
+                {
+                    "img_src": pic_url,
+                    "img_width": raw_w,
+                    "img_height": raw_h,
+                    "img_size": raw_size,
+                }
+            )
+
+        cookies = _normalize_cookies(params.get("cookies"))
+        csrf = cookies.get("bili_jct", "")
+        if not cookies.get("SESSDATA") or not csrf:
+            raise CollectorError("bili_credentials_invalid")
+
+        payload = {
+            "dyn_req": {
+                "content": {"contents": [{"raw_text": text, "type": 1, "biz_id": ""}]},
+                "pics": normalized_pics,
+                "scene": 2 if normalized_pics else 1,
+                "topic": {"from_source": "dyn.web.list"},
+                "meta": {"app_meta": {"from": "create.dynamic.web", "mobi_app": "web"}},
+            }
+        }
+        headers = _api_headers("api", cookies=cookies)
+
+        await self._pace()
+        try:
+            async with self._http.stream(
+                "POST",
+                PUBLIC_API_ORIGIN + DYNAMIC_CREATE_PATH,
+                params={"csrf": csrf},
+                json=payload,
+                headers=headers,
+                follow_redirects=False,
+            ) as response:
+                if 300 <= response.status_code < 400:
+                    raise CollectorError(
+                        "bili_redirect_forbidden", upstream_status=response.status_code
+                    )
+                if response.status_code == 401:
+                    raise CollectorError("bili_cookie_expired", upstream_status=401)
+                if response.status_code in {412, 429}:
+                    raise CollectorError("bili_account_risk", upstream_status=response.status_code)
+                if response.status_code >= 400:
+                    raise CollectorError("bili_http_status", upstream_status=response.status_code)
+                buf = bytearray()
+                async for chunk in response.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > 65_536:
+                        raise CollectorError("upstream_body_too_large")
+                body = bytes(buf)
+        except CollectorError:
+            raise
+        except httpx.HTTPError:
+            raise CollectorError("bili_upstream_unavailable") from None
+
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CollectorError("upstream_invalid_shape") from None
+        if not isinstance(obj, dict):
+            raise CollectorError("upstream_invalid_shape")
+        code = obj.get("code")
+        if code == -101:
+            raise CollectorError("bili_cookie_expired", upstream_code=-101)
+        if code in {-352, -412} or obj.get("v_voucher"):
+            raise CollectorError(
+                "bili_account_risk", upstream_code=code if isinstance(code, int) else None
+            )
+        data = obj.get("data")
+        if code != 0 or not isinstance(data, dict):
+            raise CollectorError(
+                "bili_dynamic_create_failed",
+                upstream_code=code
+                if isinstance(code, int) and not isinstance(code, bool)
+                else None,
+            )
+        dyn_id_str = str(data.get("dyn_id_str") or data.get("dyn_id") or "").strip()
+        if not dyn_id_str:
+            raise CollectorError("bili_dynamic_create_failed")
+        return {"dyn_id_str": dyn_id_str}

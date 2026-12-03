@@ -29,13 +29,36 @@ CAPABILITIES = [
     "bili.qr_generate",
     "bili.qr_poll",
     "bili.cookie_refresh",
+    "bili.danmaku_sample",
+    "bili.video_fetch",
+    "bili.media_chunk",
+    "bili.media_release",
+    "bili.upload_bfs",
+    "bili.dynamic_create",
     "mc.slot",
 ]
+
+
+def _suppress_noisy_loggers() -> None:
+    """Suppress httpx/httpcore INFO request URL logs so ?csrf= never leaks into container logs."""
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def configure_logging() -> None:
+    """Configure daemon root logging with httpx/httpcore URL logging suppressed."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    _suppress_noisy_loggers()
+
 
 __all__ = [
     "CAPABILITIES",
     "NodeDaemon",
     "compute_backoff_step",
+    "configure_logging",
     "decode_node_frame",
     "main",
 ]
@@ -53,6 +76,7 @@ class NodeDaemon:
         reconnect_base: float = 1.0,
     ) -> None:
         self.settings = settings
+        _suppress_noisy_loggers()
         self.collector = collector or BiliCollector(
             min_interval=settings.bili_min_interval,
             temp_dir=settings.temp_dir,
@@ -178,6 +202,18 @@ class NodeDaemon:
             return await self.collector.qr_poll(params)
         if action == "bili.cookie_refresh":
             return await self.collector.cookie_refresh(params)
+        if action == "bili.danmaku_sample":
+            return await self.collector.danmaku_sample(params)
+        if action == "bili.video_fetch":
+            return await self.collector.video_fetch(params)
+        if action == "bili.media_chunk":
+            return await self.collector.media_chunk(params)
+        if action == "bili.media_release":
+            return await self.collector.media_release(params)
+        if action == "bili.upload_bfs":
+            return await self.collector.upload_bfs(params)
+        if action == "bili.dynamic_create":
+            return await self.collector.dynamic_create(params)
         if action == "mc.status":
             return await self.mc_slot.status()
         if action == "mc.dispatch_goal":
@@ -210,6 +246,8 @@ class NodeDaemon:
                     "region": self.settings.node_region,
                     "ts": time.time(),
                 }
+            elif action == "bili.media_release":
+                data = await self._execute_action(action, params)
             else:
                 sem = self._mc_rpc_semaphore if action.startswith("mc.") else self._rpc_semaphore
                 async with sem:
@@ -294,6 +332,12 @@ class NodeDaemon:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            release_fn = getattr(self.collector, "release_all_media", None)
+            if callable(release_fn):
+                with contextlib.suppress(Exception):
+                    res = release_fn()
+                    if inspect.isawaitable(res):
+                        await res
 
     def _ws_headers(self) -> dict[str, str]:
         return {
@@ -362,10 +406,7 @@ class NodeDaemon:
 
 
 async def _run_cli() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
+    configure_logging()
     settings = NodeAgentSettings()
     daemon = NodeDaemon(settings)
     loop = asyncio.get_running_loop()

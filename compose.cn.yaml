@@ -4,15 +4,15 @@ services:
     env_file: .env.node
     read_only: true
     tmpfs:
-      - /tmp:size=64m,uid=10001,gid=10001,mode=700,noexec,nosuid,nodev
+      - /tmp:size=384m,uid=10001,gid=10001,mode=700,noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     init: true
-    mem_limit: 256m
-    cpus: 0.5
-    pids_limit: 64
+    mem_limit: 768m
+    cpus: 1.5
+    pids_limit: 128
     restart: unless-stopped
     networks:
       - hakimi_cn_net
